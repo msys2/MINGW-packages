@@ -36,9 +36,6 @@ build() {
 
   ../"${_realname}-${pkgver}"/configure \
     --prefix="${MINGW_PREFIX}" \
-    --build="${MINGW_CHOST}" \
-    --host="${MINGW_CHOST}" \
-    --target="${MINGW_CHOST}" \
     --enable-static \
     --enable-shared
 
@@ -46,15 +43,11 @@ build() {
 }
 
 check() {
-  cd "build-${MSYSTEM}"
-
-  make check
+  make -C "build-${MSYSTEM}" check
 }
 
 package() {
-  cd "build-${MSYSTEM}"
+  make -C "build-${MSYSTEM}" install DESTDIR="${pkgdir}"
 
-  make install DESTDIR="${pkgdir}"
-
-  install -Dm644 "../${_realname}-${pkgver}/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 "${_realname}-${pkgver}/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
 }
