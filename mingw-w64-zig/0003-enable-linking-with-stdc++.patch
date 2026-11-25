@@ -1,0 +1,102 @@
+diff --git a/build.zig b/build.zig
+index 5cd5eda..712e382 100644
+--- a/build.zig
++++ b/build.zig
+@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) !void {
+     const flat = b.option(bool, "flat", "Put files into the installation prefix in a manner suited for upstream distribution rather than a posix file system hierarchy standard") orelse false;
+     const single_threaded = b.option(bool, "single-threaded", "Build artifacts that run in single threaded mode");
+     const use_zig_libcxx = b.option(bool, "use-zig-libcxx", "If libc++ is needed, use zig's bundled version, don't try to integrate with the system") orelse false;
++    const use_system_libcxx = b.option([]const u8, "use-system-libcxx", "Set the desired system libcxx to be used");
+ 
+     const test_step = b.step("test", "Run all the tests");
+     const skip_install_lib_files = b.option(bool, "no-lib", "skip copying of lib/ files and langref to installation prefix. Useful for development") orelse only_c;
+@@ -373,7 +374,7 @@ pub fn build(b: *std.Build) !void {
+                 }
+             }
+ 
+-            try addCmakeCfgOptionsToExe(b, cfg, exe, use_zig_libcxx);
++            try addCmakeCfgOptionsToExe(b, cfg, exe, use_zig_libcxx, use_system_libcxx);
+         } else {
+             // Here we are -Denable-llvm but no cmake integration.
+             try addStaticLlvmOptionsToModule(exe.root_module, .{
+@@ -381,6 +382,7 @@ pub fn build(b: *std.Build) !void {
+                 .llvm_has_csky = llvm_has_csky,
+                 .llvm_has_arc = llvm_has_arc,
+                 .llvm_has_xtensa = llvm_has_xtensa,
++                .use_system_libcxx = use_system_libcxx,
+             });
+         }
+         if (target.result.os.tag == .windows) {
+@@ -961,6 +963,7 @@ fn addCmakeCfgOptionsToExe(
+     cfg: CMakeConfig,
+     exe: *std.Build.Step.Compile,
+     use_zig_libcxx: bool,
++    use_system_libcxx: ?[]const u8,
+ ) !void {
+     const mod = exe.root_module;
+     const target = &mod.resolved_target.?.result;
+@@ -1011,7 +1014,22 @@ fn addCmakeCfgOptionsToExe(
+                 mod.link_libcpp = true;
+             },
+             .windows => {
+-                if (target.abi != .msvc) mod.link_libcpp = true;
++                if (target.abi != .msvc) {
++                    if (use_system_libcxx) |sys| {
++                        if (std.mem.eql(u8, sys, "stdc++")) {
++                            try addCxxKnownPath(b, cfg, exe, "libstdc++.a", null, need_cpp_includes);
++                            try addCxxKnownPath(b, cfg, exe, "libgcc_eh.a", null, need_cpp_includes);
++                            try addCxxKnownPath(b, cfg, exe, "libgcc.a", null, need_cpp_includes);
++                            try addCxxKnownPath(b, cfg, exe, "libwinpthread.a", null, need_cpp_includes);
++                        } else if (std.mem.eql(u8, sys, "c++")) {
++                            try addCxxKnownPath(b, cfg, exe, "libc++.a", null, need_cpp_includes);
++                            try addCxxKnownPath(b, cfg, exe, "libunwind.a", null, need_cpp_includes);
++                        }
++                        mod.link_libcpp = false;
++                    } else {
++                        mod.link_libcpp = true;
++                    }
++                }
+             },
+             .freebsd => {
+                 try addCxxKnownPath(b, cfg, exe, b.fmt("libc++.{s}", .{lib_suffix}), null, need_cpp_includes);
+@@ -1049,6 +1067,7 @@ fn addStaticLlvmOptionsToModule(mod: *std.Build.Module, options: struct {
+     llvm_has_csky: bool,
+     llvm_has_arc: bool,
+     llvm_has_xtensa: bool,
++    use_system_libcxx: ?[]const u8,
+ }) !void {
+     // Adds the Zig C++ sources which both stage1 and stage2 need.
+     //
+@@ -1096,7 +1115,19 @@ fn addStaticLlvmOptionsToModule(mod: *std.Build.Module, options: struct {
+ 
+     if (mod.resolved_target.?.result.os.tag != .windows or mod.resolved_target.?.result.abi != .msvc) {
+         // This means we rely on clang-or-zig-built LLVM, Clang, LLD libraries.
+-        mod.linkSystemLibrary("c++", lsl_options);
++        if (options.use_system_libcxx) |sys| {
++            if (std.mem.eql(u8, sys, "stdc++")) {
++                mod.linkSystemLibrary("stdc++", lsl_options);
++                mod.linkSystemLibrary("gcc_eh", lsl_options);
++                mod.linkSystemLibrary("gcc", lsl_options);
++                mod.linkSystemLibrary("winpthread", lsl_options);
++            } else if (std.mem.eql(u8, sys, "c++")) {
++                mod.linkSystemLibrary("c++", lsl_options);
++                mod.linkSystemLibrary("unwind", lsl_options);
++            }
++        } else {
++          mod.linkSystemLibrary("c++", lsl_options);
++        }
+     }
+ 
+     if (mod.resolved_target.?.result.os.tag == .windows) {
+@@ -1161,6 +1192,11 @@ fn addCMakeLibraryList(mod: *std.Build.Module, list: []const u8) void {
+             mem.endsWith(u8, lib, ".lib") and !fs.path.isAbsolute(lib))
+         {
+             mod.linkSystemLibrary(lib[0 .. lib.len - ".lib".len], .{});
++        } else if (mod.resolved_target.?.result.os.tag == .windows and
++            mem.startsWith(u8, lib, "lib") and mem.endsWith(u8, lib, ".a") and
++            !fs.path.isAbsolute(lib))
++        {
++            mod.linkSystemLibrary(lib["lib".len .. lib.len - ".a".len], .{});
+         } else {
+             mod.addObjectFile(.{ .cwd_relative = lib });
+         }
