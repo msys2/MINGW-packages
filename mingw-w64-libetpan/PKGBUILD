@@ -1,0 +1,93 @@
+# Maintainer: Yuchen Guo <gyuchen86@gmail.com>
+
+_realname=libetpan
+pkgbase=mingw-w64-${_realname}
+pkgname=("${MINGW_PACKAGE_PREFIX}-${_realname}")
+pkgver=1.9.4
+pkgrel=1
+pkgdesc='Portable, efficient middleware for different kinds of mail access (mingw-w64)'
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+msys2_repository_url='https://github.com/dinhvh/libetpan'
+url='https://www.etpan.org/libetpan.html'
+msys2_references=(
+  'archlinux: libetpan'
+  'gentoo: net-libs/libetpan'
+)
+license=('spdx:BSD-3-Clause')
+depends=(
+  "${MINGW_PACKAGE_PREFIX}-cyrus-sasl"
+  "${MINGW_PACKAGE_PREFIX}-gnutls"
+  "${MINGW_PACKAGE_PREFIX}-libiconv"
+  "${MINGW_PACKAGE_PREFIX}-libwinpthread"
+  "${MINGW_PACKAGE_PREFIX}-zlib"
+  "${MINGW_PACKAGE_PREFIX}-cc-libs"   # src/windows/win_init.cpp is C++
+)
+makedepends=(
+  "${MINGW_PACKAGE_PREFIX}-cc"
+  "${MINGW_PACKAGE_PREFIX}-autotools"
+  "${MINGW_PACKAGE_PREFIX}-pkgconf"
+)
+source=("https://github.com/dinhvh/libetpan/archive/${pkgver}/${_realname}-${pkgver}.tar.gz")
+# Run `updpkgsums` once in this directory to fill this in.
+sha256sums=('82ec8ea11d239c9967dbd1717cac09c8330a558e025b3e4dc6a7594e80d13bb1')
+
+prepare() {
+  cd "${_realname}-${pkgver}"
+  # Don't build the sample programs in tests/: they call the POSIX two-argument
+  # mkdir(), which fails to compile on Windows. They are not installed anyway.
+  sed -i 's/^SUBDIRS = build-windows include src tests doc$/SUBDIRS = build-windows include src doc/' Makefile.am
+  # autogen.sh would also run configure with --enable-debug; regenerate only.
+  autoreconf -fiv
+}
+
+build() {
+  # Build in a copy of the source tree, as with other autotools packages in MSYS2.
+  rm -rf "build-${MSYSTEM}"
+  cp -r "${_realname}-${pkgver}" "build-${MSYSTEM}"
+  cd "build-${MSYSTEM}"
+
+  # libetpan 1.9.4 still uses K&R-style function definitions, which C23 removed.
+  # Recent autoconf selects -std=gnu23 automatically; CFLAGS comes later on the
+  # compiler command line, so this overrides it.
+  CFLAGS+=" -std=gnu17"
+  # The Windows code in mailstream_{socket,ssl,low}.c stores event HANDLEs in a
+  # winsock fd_set and passes fd_set.fd_array to WaitForMultipleObjects().
+  # SOCKET and HANDLE are both pointer-sized, so this works, but current
+  # compilers treat the type mismatch as an error.  Turn it back into a warning.
+  CFLAGS+=" -Wno-error=int-conversion -Wno-error=incompatible-pointer-types"
+  # Several MinGW sources call closesocket()/gmtime_r()/localtime_r() without
+  # including win_etpan.h, where they are declared.
+  CFLAGS+=" -Wno-error=implicit-function-declaration"
+
+  # The flag above also lets configure's "pthread_create with -pthread" test
+  # pass, so configure picks -pthread instead of -lpthread.  libtool links the
+  # DLL with -nostdlib and drops -pthread, which leaves the pthread_* symbols
+  # undefined.  Link winpthread explicitly.
+  #
+  # GnuTLS instead of OpenSSL, to match claws-mail's --enable-gnutls.
+  # No Berkeley DB / curl / expat: claws-mail uses none of the features that need them.
+  ./configure \
+    LIBS="-lpthread" \
+    --prefix="${MINGW_PREFIX}" \
+    --build="${MINGW_CHOST}" \
+    --host="${MINGW_CHOST}" \
+    --disable-static \
+    --enable-shared \
+    --with-gnutls \
+    --without-openssl \
+    --with-sasl \
+    --with-zlib \
+    --without-curl \
+    --without-expat \
+    --disable-db
+
+  make
+}
+
+package() {
+  cd "build-${MSYSTEM}"
+  make DESTDIR="${pkgdir}" install
+
+  install -Dm644 COPYRIGHT "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/COPYRIGHT"
+}
