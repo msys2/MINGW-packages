@@ -1,0 +1,86 @@
+# Maintainer: Flecha maintainers <maintainers@flecha-lang.org>
+
+_realname=flecha
+pkgbase="mingw-w64-${_realname}"
+pkgname="${MINGW_PACKAGE_PREFIX}-${_realname}"
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="The Flecha programming language, toolchain, and language server (mingw-w64)"
+arch=('any')
+mingw_arch=('ucrt64')
+url='https://flecha-lang.org/'
+msys2_repository_url='https://github.com/segfaultcafe/flecha'
+license=('spdx:MIT')
+depends=(
+  "${MINGW_PACKAGE_PREFIX}-cc-libs"
+  "${MINGW_PACKAGE_PREFIX}-clang"
+  "${MINGW_PACKAGE_PREFIX}-llvm-libs"
+)
+makedepends=(
+  "${MINGW_PACKAGE_PREFIX}-cmake"
+  "${MINGW_PACKAGE_PREFIX}-llvm"
+  "${MINGW_PACKAGE_PREFIX}-ninja"
+)
+source=(
+  "${_realname}-${pkgver}.tar.gz::${msys2_repository_url}/archive/refs/tags/v${pkgver}.tar.gz"
+)
+noextract=("${_realname}-${pkgver}.tar.gz")
+sha256sums=('5ca74b57ca9f8f02e13ca04e9ecdf28a3be3a6f4ec2e201396385deed6a84c4c')
+
+prepare() {
+  # The source tag contains a compile_commands.json symlink. Windows cannot
+  # create it when the target build directory does not exist, but bsdtar still
+  # extracts the complete source tree before returning an error.
+  bsdtar -xf "${srcdir}/${_realname}-${pkgver}.tar.gz" -C "${srcdir}" || true
+  rm -f "${srcdir}/${_realname}-${pkgver}/compile_commands.json"
+}
+
+build() {
+  declare -a _build_type
+  if check_option "debug" "n"; then
+    _build_type=(-DCMAKE_BUILD_TYPE=Release)
+  else
+    _build_type=(-DCMAKE_BUILD_TYPE=Debug)
+  fi
+
+  CC=clang \
+  CXX=clang++ \
+  MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
+    cmake \
+      -Wno-author \
+      -GNinja \
+      -DCMAKE_INSTALL_PREFIX="${MINGW_PREFIX}" \
+      -DBUILD_TESTING=OFF \
+      -DFLECHA_RELEASE_BUILD=ON \
+      -DLLVM_DIR="${MINGW_PREFIX}/lib/cmake/llvm" \
+      "${_build_type[@]}" \
+      -S "${_realname}-${pkgver}" \
+      -B "build-${MSYSTEM}"
+
+  cmake --build "build-${MSYSTEM}"
+}
+
+check() {
+  "${srcdir}/build-${MSYSTEM}/flecha.exe" --version
+  "${srcdir}/build-${MSYSTEM}/longbow.exe" --version
+  test -x "${srcdir}/build-${MSYSTEM}/flecha-lsp.exe"
+
+  cmake \
+    -DFLECHA_COMPILER="${srcdir}/build-${MSYSTEM}/flecha.exe" \
+    -DLONGBOW="${srcdir}/build-${MSYSTEM}/longbow.exe" \
+    -DOUTPUT_ROOT="${srcdir}/build-${MSYSTEM}/package-smoke" \
+    -DSTANDARD_LIBRARY="${srcdir}/${_realname}-${pkgver}/std/src" \
+    -DEXECUTABLE_SUFFIX=.exe \
+    -P "${srcdir}/${_realname}-${pkgver}/cmake/release_smoke.cmake"
+}
+
+package() {
+  DESTDIR="${pkgdir}" cmake --install "build-${MSYSTEM}"
+
+  # Flecha's standalone release bundles vendor LLVM and its transitive DLLs.
+  # MSYS2 supplies and updates those libraries through package dependencies.
+  find "${pkgdir}${MINGW_PREFIX}/bin" -maxdepth 1 -type f -name '*.dll' -delete
+
+  install -Dm644 "${_realname}-${pkgver}/LICENSE" \
+    "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+}
