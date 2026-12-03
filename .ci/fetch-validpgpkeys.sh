@@ -1,9 +1,10 @@
 #!/bin/bash
 
-set -e
-
 # use ./ otherwise it resolves the whole PATH
 . ./PKGBUILD
+
+# Note: set after sourcing PKGBUILD.
+set -e
 
 _keyservers=(
     "hkps://keyserver.ubuntu.com"
