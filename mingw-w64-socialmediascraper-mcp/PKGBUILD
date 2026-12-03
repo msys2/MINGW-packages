@@ -1,0 +1,88 @@
+# Maintainer: shisan12323 (GitHub)
+_realname=socialmediascraper-mcp
+pkgbase="mingw-w64-${_realname}"
+pkgname="${MINGW_PACKAGE_PREFIX}-${_realname}"
+pkgver=0.1.1
+pkgrel=1
+pkgdesc="Local stdio MCP social-data request discovery and preview adapter (mingw-w64)"
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+url="https://socialmediascraper.org/"
+msys2_repository_url="https://github.com/aistudio12/socialmediascraper-mcp-node"
+license=('spdx:MIT AND Apache-2.0 AND BSD-3-Clause')
+depends=("${MINGW_PACKAGE_PREFIX}-nodejs")
+makedepends=("${MINGW_PACKAGE_PREFIX}-nodejs")
+options=('!strip')
+source=(
+  "https://github.com/aistudio12/socialmediascraper-mcp-node/releases/download/v${pkgver}/socialmediascraper-mcp-${pkgver}.tgz"
+  "https://raw.githubusercontent.com/aistudio12/socialmediascraper-mcp-node/bd8a209862a32f5e713006b0451aa5ee10a4c816/examples/homebrew/npm-shrinkwrap.json"
+  "smoke.cjs"
+)
+sha256sums=('98d24faf67114de1596645e40f5808fe514c0acec27a0b8c410aa735439fcc0e'
+            '3668fd9e3a8b40dd516329dcb7929032765f7bdc87f00fb51d0c372895a0997f'
+            'eadffa27cf66abbc11ececef68a39e38393a7df9e3b7ad2a2e9c73731437f84b')
+
+prepare() {
+  cd "${srcdir}/package"
+  # Preserve original source hashes before packaging-only metadata changes.
+  node - <<'JS'
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const hashes = {};
+function visit(dir) {
+  for (const entry of fs.readdirSync(dir, {withFileTypes:true})) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) visit(file);
+    else if (file !== 'package.json') hashes[file.split(path.sep).join('/')] = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  }
+}
+visit('.');
+fs.writeFileSync('../original-source-hashes.json', JSON.stringify(hashes));
+JS
+  cp "${srcdir}/npm-shrinkwrap.json" .
+  : > "${srcdir}/npm-userconfig"
+  : > "${srcdir}/npm-globalconfig"
+  env -u NODE_AUTH_TOKEN -u NPM_TOKEN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+    --userconfig "${srcdir}/npm-userconfig" --globalconfig "${srcdir}/npm-globalconfig" \
+    --registry https://registry.npmjs.org --cache "${srcdir}/npm-cache"
+}
+
+build() {
+  cd "${srcdir}/package"
+  # Bundle the locked source dependencies so package() is strictly offline.
+  local bundled
+  bundled=$(node -p 'JSON.stringify(Object.keys(require("./package.json").dependencies || {}))')
+  npm pkg set --json "bundledDependencies=${bundled}"
+  mkdir -p "${srcdir}/packed"
+  npm pack --ignore-scripts --pack-destination "${srcdir}/packed"
+}
+
+check() {
+  MSYS2_ARG_CONV_EXCL='*' node "$(cygpath -m "${srcdir}/smoke.cjs")" \
+    "$(cygpath -m "$(command -v node)")" "$(cygpath -m "${srcdir}/package/src/cli.js")"
+}
+
+package() {
+  env -u NODE_AUTH_TOKEN -u NPM_TOKEN npm install --global --offline --ignore-scripts --no-audit --no-fund \
+    --userconfig "${srcdir}/npm-userconfig" --globalconfig "${srcdir}/npm-globalconfig" \
+    --cache "${srcdir}/npm-cache" --prefix "${pkgdir}${MINGW_PREFIX}" \
+    "${srcdir}/packed/${_realname}-${pkgver}.tgz"
+  local root relative
+  root=$(cygpath -u "$(npm root --global --prefix "${pkgdir}${MINGW_PREFIX}")")
+  [[ "${root}" == "${pkgdir}${MINGW_PREFIX}/"* ]] || return 1
+  # Preserve the verified lock as installed provenance; npm's global install
+  # does not retain this file from the packed application automatically.
+  install -m644 "${srcdir}/npm-shrinkwrap.json" "${root}/${_realname}/npm-shrinkwrap.json"
+  relative="${root#${pkgdir}${MINGW_PREFIX}/}/${_realname}"
+  # This generated lock belongs to npm's staged global root, not to the app.
+  rm -f "${root}/.package-lock.json"
+  install -d "${pkgdir}${MINGW_PREFIX}/bin"
+  cat > "${pkgdir}${MINGW_PREFIX}/bin/${_realname}" <<SH
+#!/bin/sh
+set -eu
+base=\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)
+exec node "\$(cygpath -m "\$base/${relative}/src/cli.js")" "\$@"
+SH
+  chmod 755 "${pkgdir}${MINGW_PREFIX}/bin/${_realname}"
+  install -Dm644 "${srcdir}/package/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 "${srcdir}/package/README.md" "${pkgdir}${MINGW_PREFIX}/share/doc/${_realname}/README.md"
+}
