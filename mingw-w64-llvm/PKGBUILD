@@ -31,7 +31,7 @@ pkgname=(
 )
 _pkgver=23.1.6
 pkgver=${_pkgver/-/}
-pkgrel=3
+pkgrel=4
 pkgdesc="C language family frontend for LLVM (mingw-w64)"
 arch=('any')
 mingw_arch=('mingw64' 'ucrt64' 'clang64' 'clangarm64')
@@ -268,6 +268,25 @@ build() {
     -B build-${MSYSTEM}
 
   cmake --build build-${MSYSTEM}
+
+  # Extra pass: build compiler-rt's builtins as ARM64X
+  _clang_major=${_pkgver%%.*}
+  if [[ $MINGW_PACKAGE_PREFIX == *-clang-* && $CARCH == aarch64 ]]; then
+    MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
+    cmake \
+      -GNinja \
+      -DCOMPILER_RT_BUILD_BUILTINS=ON \
+      "${common_cmake_args[@]}" \
+      "${platform_config[@]}" \
+      -DCMAKE_C_FLAGS_INIT="-marm64x" \
+      -DCMAKE_CXX_FLAGS_INIT="-marm64x" \
+      -DCMAKE_ASM_FLAGS_INIT="-marm64x" \
+      -DCMAKE_INSTALL_PREFIX=${MINGW_PREFIX}/lib/clang/${_clang_major} \
+      -S ${_pkgfn}/compiler-rt/lib/builtins \
+      -B build-${MSYSTEM}-arm64x-compiler-rt
+
+    cmake --build build-${MSYSTEM}-arm64x-compiler-rt
+  fi
 }
 
 check() {
@@ -309,6 +328,12 @@ package_clang() {
   sed -i.orig '/\(extra\|scan-build\|scan-build-py\|scan-view\)\/cmake_install.cmake/d' \
     build-${MSYSTEM}/tools/clang/tools/cmake_install.cmake
   DESTDIR="${pkgdir}" cmake --install "${srcdir}"/build-${MSYSTEM}/tools/clang
+
+  # Install ARM64EC aliases
+  if [[ $MINGW_PACKAGE_PREFIX == *-clang-* && $CARCH == aarch64 ]]; then
+    install -Dm755 "${pkgdir}"${MINGW_PREFIX}/bin/clang.exe "${pkgdir}"${MINGW_PREFIX}/bin/arm64ec-w64-mingw32-clang.exe
+    install -Dm755 "${pkgdir}"${MINGW_PREFIX}/bin/clang.exe "${pkgdir}"${MINGW_PREFIX}/bin/arm64ec-w64-mingw32-clang++.exe
+  fi
 
   install -Dm644 "${srcdir}"/${_pkgfn}/clang/LICENSE.TXT \
     "${pkgdir}"${MINGW_PREFIX}/share/licenses/clang/LICENSE
@@ -380,6 +405,12 @@ package_compiler-rt() {
   fi
 
   DESTDIR="${pkgdir}" cmake --install "${srcdir}"/build-${MSYSTEM}//projects/compiler-rt
+
+  # Overwrite the plain aarch64 builtins with the ARM64X (hybrid) ones built above
+  if [[ $MINGW_PACKAGE_PREFIX == *-clang-* && $CARCH == aarch64 ]]; then
+    DESTDIR="${pkgdir}" cmake --install "${srcdir}/build-${MSYSTEM}-arm64x-compiler-rt"
+  fi
+
   mkdir -p "${pkgdir}"${MINGW_PREFIX}/bin/
   find "${pkgdir}"${MINGW_PREFIX}/lib/clang/${pkgver%.[0-9].*}/lib/windows/ \
     -name '*.dll' -exec mv '{}' "${pkgdir}"${MINGW_PREFIX}/bin/ \;
@@ -400,8 +431,12 @@ package_gcc-compat() {
 
   mkdir -p "${pkgdir}"${MINGW_PREFIX}/bin
 
+  local _aliases=(gcc g++ ${MINGW_CHOST}-gcc ${MINGW_CHOST}-g++)
+  if [[ $MINGW_PACKAGE_PREFIX == *-clang-* && $CARCH == aarch64 ]]; then
+    _aliases+=(arm64ec-w64-mingw32-gcc arm64ec-w64-mingw32-g++)
+  fi
   local _alias
-  for _alias in gcc g++ ${MINGW_CHOST}-gcc ${MINGW_CHOST}-g++; do
+  for _alias in "${_aliases[@]}"; do
     cp -f "${srcdir}"/build-${MSYSTEM}/bin/clang.exe "${pkgdir}"${MINGW_PREFIX}/bin/${_alias}.exe
   done
 }
