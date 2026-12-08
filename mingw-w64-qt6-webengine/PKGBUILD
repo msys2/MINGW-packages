@@ -13,8 +13,9 @@ url='https://www.qt.io'
 msys2_references=(
   'archlinux: qt6-webengine'
 )
-QTWEBENGINE_CCACHE=1
-QTWEBENGINE_JUMBO=20
+# Build options (see build()); an environment variable of the same name overrides them
+: "${QTWEBENGINE_CCACHE:=1}"
+: "${QTWEBENGINE_JUMBO:=20}"
 license=('spdx:BSD-3-Clause AND GFDL-1.3-no-invariants-only AND GPL-2.0-only AND GPL-3.0-only AND LGPL-3.0-only' 'custom')
 depends=("${MINGW_PACKAGE_PREFIX}-cc-libs"
          #"${MINGW_PACKAGE_PREFIX}-ffmpeg"
@@ -57,7 +58,6 @@ makedepends=("${MINGW_PACKAGE_PREFIX}-cc"
              "${MINGW_PACKAGE_PREFIX}-qt6-webchannel"
              "bison"
              "flex"
-             "make"
              "rsync")
 if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
   makedepends+=("${MINGW_PACKAGE_PREFIX}-ccache")
@@ -294,7 +294,13 @@ prepare() {
 }
 
 build() {
-  # Optional build-time knobs (all off by default, mainly for CI):
+  # NOTE: --compress-debug-sections=zlib is ELF-only; GAS and the linker
+  # both reject it on PE/COFF targets, so we don't pass any compress flag.
+  # Force GNU binutils objcopy: llvm-objcopy chokes on Qt6WebEngineCore.dll
+  # with "invalid SymbolTableIndex" during the --only-keep-debug step that
+  # QtSeparateDebugInfo.cmake runs after the link. GNU objcopy from
+  # mingw-w64 binutils handles the same DLL fine.
+  # Build-time knobs (defaults set at the top of this file, mainly for CI):
   #   QTWEBENGINE_CCACHE=1   compile through ccache. QtWebEngine forwards
   #                          CMAKE_CXX_COMPILER_LAUNCHER to GN as cc_wrapper,
   #                          so the chromium objects are cached too. Precompiled
@@ -308,9 +314,12 @@ build() {
   if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
     export NINJAFLAGS="${NINJAFLAGS:--j4}"
     export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-6G}"
-    local _ccache
-    _ccache="$(cygpath -m "$(command -v ccache)")" || {
-      error "QTWEBENGINE_CCACHE=1 but ccache was not found"; return 1; }
+    # Call ${MINGW_PREFIX}/bin/ccache by path: makepkg defines a shell function
+    # named "ccache" that wants /usr/bin/ccache and exits makepkg without it.
+    local _ccache_bin="${MINGW_PREFIX}/bin/ccache.exe" _ccache
+    [[ -x "${_ccache_bin}" ]] || {
+      error "QTWEBENGINE_CCACHE=1 but ${_ccache_bin} was not found"; return 1; }
+    _ccache="$(cygpath -m "${_ccache_bin}")"
     # Hash paths relative to $srcdir so hits survive a different checkout dir.
     export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$(cygpath -m "${srcdir}")}"
     export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
@@ -322,7 +331,7 @@ build() {
     if [[ "${QTWEBENGINE_PCH:-0}" != 1 ]]; then
       _extra_cmake+=(-DFEATURE_webengine_precompiled_headers=OFF)
     fi
-    ccache -z >/dev/null 2>&1 || true
+    "${_ccache_bin}" -z >/dev/null 2>&1 || true
   fi
   if [[ -n "${QTWEBENGINE_JUMBO:-}" ]]; then
     if [[ "${QTWEBENGINE_JUMBO}" == 0 ]]; then
@@ -330,6 +339,13 @@ build() {
     else
       _extra_cmake+=(-DFEATURE_webengine_jumbo_build="${QTWEBENGINE_JUMBO}")
     fi
+  fi
+
+  # CMake refuses to reuse a build dir made by another generator
+  if [[ -f build-${MSYSTEM}/CMakeCache.txt ]] && \
+     ! grep -qx 'CMAKE_GENERATOR:INTERNAL=Ninja' build-${MSYSTEM}/CMakeCache.txt; then
+    warning "build-${MSYSTEM} was configured with another generator, removing it"
+    rm -rf build-${MSYSTEM}
   fi
 
   MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
@@ -353,7 +369,7 @@ build() {
   cmake --build build-${MSYSTEM}
 
   if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
-    ccache -s || true
+    "${MINGW_PREFIX}/bin/ccache.exe" -s || true
   fi
 }
 
