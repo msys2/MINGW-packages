@@ -3,8 +3,8 @@
 _realname=orcus
 pkgbase=mingw-w64-${_realname}
 pkgname=("${MINGW_PACKAGE_PREFIX}-${_realname}")
-pkgver=0.20.0
-pkgrel=6
+pkgver=0.22.0
+pkgrel=1
 pkgdesc="Standalone file import filter library for spreadsheet documents (ODS, XLSX and CSV). (mingw-w64)"
 arch=('any')
 mingw_arch=('ucrt64' 'clang64' 'clangarm64')
@@ -15,76 +15,84 @@ msys2_references=(
 )
 license=('spdx:MPL-2.0')
 depends=("${MINGW_PACKAGE_PREFIX}-cc-libs"
-         "${MINGW_PACKAGE_PREFIX}-boost-libs"
          "${MINGW_PACKAGE_PREFIX}-ixion"
          "${MINGW_PACKAGE_PREFIX}-zlib")
 makedepends=("${MINGW_PACKAGE_PREFIX}-cc"
-             "${MINGW_PACKAGE_PREFIX}-autotools"
+             "${MINGW_PACKAGE_PREFIX}-cmake"
+             "${MINGW_PACKAGE_PREFIX}-ninja"
              "${MINGW_PACKAGE_PREFIX}-boost"
              "${MINGW_PACKAGE_PREFIX}-mdds"
              "${MINGW_PACKAGE_PREFIX}-python")
-optdepends=("${MINGW_PACKAGE_PREFIX}-python: Python bindings")
+# optdepends=(
+#   "${MINGW_PACKAGE_PREFIX}-python: Python bindings"
+# )
 source=("https://gitlab.com/orcus/orcus/-/archive/${pkgver}/${_realname}-${pkgver}.tar.bz2"
         "001-fix-build-on-mingw.patch"
-        "003-do-not-search-for-boost-system.patch")
-sha256sums=('767ddd06d72b18c5e6c65af74a78b8c7b9326c7163fde1066b97369769a68f35'
-            '95b5ad424d9b1692f5013f78646347baf27e0a15ac3a4dd00885bd0b7a0ea050'
-            '112f73f7695e9963913cd21f5245391529101a660a8f3b3fff805fb4958d5d21')
+        "002-generate-pkgconfig-file.patch")
+sha256sums=('8e62b4d2c1555c1e6f9448ef8d879661e0ef87f1c364db1f805f81d535aadf3b'
+            'e74ffb61ca0efe5ae585339c59a2ca1f91fad50cacb02a93fb5fe36b3c274731'
+            '7cc9bdb84004ab404726a98377350e3c33b9c7ee97ff31468990cabf306a716e')
 
 prepare() {
   cd ${_realname}-${pkgver}
-  patch -p1 -i "${srcdir}"/001-fix-build-on-mingw.patch
-  patch -p1 -i "${srcdir}"/003-do-not-search-for-boost-system.patch
-
-  autoreconf -fiv
+  patch -Np1 -i "${srcdir}"/001-fix-build-on-mingw.patch
+  patch -Np1 -i "${srcdir}"/002-generate-pkgconfig-file.patch
 }
 
 build() {
-  mkdir -p "${srcdir}/build-${MSYSTEM}" && cd "${srcdir}/build-${MSYSTEM}"
-
-  export lt_cv_deplibs_check_method='pass_all'
-
   declare -a _extra_config
-  if [[ ${CARCH} == x86_64 ]]; then
-    _extra_config+=("--with-cpu-features")
+  if check_option "debug" "n"; then
+    _extra_config+=("-DCMAKE_BUILD_TYPE=Release")
+  else
+    _extra_config+=("-DCMAKE_BUILD_TYPE=Debug")
   fi
 
-  ../${_realname}-${pkgver}/configure \
-    --prefix=${MINGW_PREFIX} \
-    --with-boost=${MINGW_PREFIX} \
-    --without-benchmark \
-    "${_extra_config[@]}"
+  if [[ ${CARCH} == x86_64 ]]; then
+    _extra_config+=("-DORCUS_WITH_CPU_FEATURES=ON" "-DORCUS_WITH_SSE42=ON" "-DORCUS_WITH_AVX2=ON")
+  fi
 
-  make
+  _mdds_inc=$(pkgconf --cflags-only-I mdds)
+  _mdds_inc=${_mdds_inc/-I/}
+  _ixion_inc=$(pkgconf --cflags-only-I libixion)
+  _ixion_inc=${_ixion_inc/-I/}
+
+  MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
+  cmake \
+    -Wno-author \
+    -GNinja \
+    -DCMAKE_INSTALL_PREFIX="${MINGW_PREFIX}" \
+    -DBUILD_SHARED_LIBS=ON \
+    -DMDDS_INCLUDEDIR="${_mdds_inc}" \
+    -DIXION_INCLUDEDIR="${_ixion_inc}" \
+    -DPython3_EXECUTABLE=${MINGW_PREFIX}/bin/python \
+    "${_extra_config[@]}" \
+    -S ${_realname}-${pkgver} \
+    -B build-${MSYSTEM}
+
+  cmake --build build-${MSYSTEM}
 }
 
 check() {
-  cd "${srcdir}/build-${MSYSTEM}"
-
-  make check || true
+  CTEST_OUTPUT_ON_FAILURE=ON \
+  CTEST_PARALLEL_LEVEL=$(nproc) \
+  cmake --build build-${MSYSTEM} --target check || true
 }
 
 package() {
-  cd "${srcdir}/build-${MSYSTEM}"
+  DESTDIR="${pkgdir}" cmake --install build-${MSYSTEM}
 
-  DESTDIR="${pkgdir}" make install
+  # MSYS2_ARG_CONV_EXCL="-p" python -m compileall \
+  #   -o 0 -o 1 -q -s"${pkgdir}" -p"/" "${pkgdir}${MINGW_PREFIX}/lib/python"*
 
-  MSYS2_ARG_CONV_EXCL="-p" python -m compileall \
-    -o 0 -o 1 -q -s"${pkgdir}" -p"/" "${pkgdir}${MINGW_PREFIX}/lib/python"*
-
-  PREFIX_WIN=$(cygpath -wm ${MINGW_PREFIX})
-  find "${pkgdir}${MINGW_PREFIX}/lib/pkgconfig" -type f -name '*.pc' \
-    -exec sed -i -e "s|${PREFIX_WIN}|\$\{prefix\}|g" {} \;
-
-  if [[ ${MINGW_PACKAGE_PREFIX} == *-clang-* ]]; then
-    _pyver=$(${MINGW_PREFIX}/bin/python -c "import sys;sys.stdout.write('.'.join(map(str, sys.version_info[:2])))")
-    # Use *.pyd extension for python modules
-    for _dll in "${pkgdir}${MINGW_PREFIX}"/lib/python${_pyver}/site-packages/*.dll; do
-      mv ${_dll} ${_dll/.dll/.pyd}
-    done
-    # remove unused import libraries
-    rm -f "${pkgdir}${MINGW_PREFIX}"/lib/python${_pyver}/site-packages/*.dll.a
-  fi
+  # if [[ ${MINGW_PACKAGE_PREFIX} == *-clang-* ]]; then
+  #   _pyver=$(${MINGW_PREFIX}/bin/python -c "import sys;sys.stdout.write('.'.join(map(str, sys.version_info[:2])))")
+  #   # Use *.pyd extension for python modules
+  #   for _dll in "${pkgdir}${MINGW_PREFIX}"/lib/python${_pyver}/site-packages/*.dll; do
+  #     mv ${_dll} ${_dll/.dll/.pyd}
+  #   done
+  #   # remove unused import libraries
+  #   rm -f "${pkgdir}${MINGW_PREFIX}"/lib/python${_pyver}/site-packages/*.dll.a
+  # fi
 
   install -Dm644 "${srcdir}"/${_realname}-${pkgver}/LICENSE \
     "${pkgdir}"${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE

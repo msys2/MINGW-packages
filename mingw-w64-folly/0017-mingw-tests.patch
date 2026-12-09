@@ -1,0 +1,320 @@
+Fix building and running the tests on MinGW-w64 (GCC and clang).
+
+* SysTime.h: include <sys/time.h> for mingw-w64's gettimeofday().
+* HHWheelTimerSlowTests.cpp: include Unistd.h for usleep(); keep the 10000
+  timeouts of the Stress test off the 1MB main thread stack.
+* StringToFloatBenchmark.cpp: _strtod_l is dllimport, not constexpr.
+* FileTest.cpp, FsUtilTest.cpp: libc++ has no ofstream(std::wstring); pass
+  the path.
+* UninitializedMemoryHacksTest.cpp: libc++ 23 keeps vector's members in
+  std::__vector_layout.
+* heap_vector_types_test.cpp: libc++ 23 grows a vector through a copy of
+  the allocator; share the allocation counter between copies.
+* lang/test/ExceptionTest.cpp: on Windows folly's terminate handler prints
+  the message, and gtest only has simple regexes.
+* test/ExceptionTest.cpp: __FILE__ may use forward slashes.
+* MallctlHelperTest.cpp: skip when jemalloc is not the allocator in use.
+* SocketFileDescriptorMapTest.cpp: MinGW's close() frees the socket handle
+  value after a duplicate; skip if the value is not reused.
+* PThreadTest.cpp: skip when the key limit is above the test's bound
+  (winpthreads allows 2^20 keys).
+--- a/folly/portability/SysTime.h
++++ b/folly/portability/SysTime.h
+@@ -28,6 +28,11 @@
+ // Someone decided this was a good place to define timeval.....
+ #include <folly/portability/Windows.h>
+ 
++#ifndef _MSC_VER
++// mingw-w64 provides gettimeofday().
++#include <sys/time.h>
++#endif
++
+ struct folly_port_struct_timezone_ {
+   int tz_minuteswest;
+   int tz_dsttime;
+--- a/folly/container/test/heap_vector_types_test.cpp
++++ b/folly/container/test/heap_vector_types_test.cpp
+@@ -66,7 +66,7 @@
+ template <typename T>
+ struct CountingAllocator : std::allocator<T> {
+   T* allocate(std::size_t n) {
+-    nAllocations += 1;
++    *nAllocations += 1;
+     return std::allocator<T>::allocate(n);
+   }
+   // std::vector may allocate via allocator_traits::allocate_at_least, which
+@@ -79,10 +79,12 @@
+   template <typename Base = std::allocator<T>>
+     requires requires(Base& b, std::size_t n) { b.allocate_at_least(n); }
+   auto allocate_at_least(std::size_t n) {
+-    nAllocations += 1;
++    *nAllocations += 1;
+     return std::allocator<T>::allocate_at_least(n);
+   }
+-  int nAllocations{0};
++  // Shared by copies: libc++ 23 grows a vector through a __split_buffer that
++  // holds a copy of the allocator, not a reference to the vector's one.
++  std::shared_ptr<int> nAllocations = std::make_shared<int>(0);
+ 
+   template <typename U>
+   struct rebind {
+@@ -894,7 +896,7 @@
+   SetT::iterator it = a.begin();
+   ASSERT_FALSE(it == a.end());
+   EXPECT_EQ(it->count_, 20);
+-  EXPECT_EQ(a.get_container().get_allocator().nAllocations, 20);
++  EXPECT_EQ(*a.get_container().get_allocator().nAllocations, 20);
+ 
+   std::list<CountCopyCtor> v;
+   for (int i = 0; i < 20; ++i) {
+@@ -902,7 +904,7 @@
+   }
+   a.insert(v.begin(), v.end());
+   check_invariant(a);
+-  EXPECT_EQ(a.get_container().get_allocator().nAllocations, 21);
++  EXPECT_EQ(*a.get_container().get_allocator().nAllocations, 21);
+ }
+ 
+ TEST(HeapVectorTest, EmptyTest) {
+--- a/folly/io/async/test/HHWheelTimerSlowTests.cpp
++++ b/folly/io/async/test/HHWheelTimerSlowTests.cpp
+@@ -23,6 +23,7 @@
+ #include <folly/io/async/test/UndelayedDestruction.h>
+ #include <folly/io/async/test/Util.h>
+ #include <folly/portability/GTest.h>
++#include <folly/portability/Unistd.h>
+ 
+ using namespace folly;
+ using std::chrono::milliseconds;
+@@ -270,7 +271,8 @@
+   StackWheelTimer t(&eventBase, milliseconds(1));
+ 
+   long timeoutcount = 10000;
+-  TestTimeout timeouts[10000];
++  // On the heap: 10000 of them overflow the 1MB main thread stack on Windows.
++  std::vector<TestTimeout> timeouts(10000);
+   long runtimeouts = 0;
+   for (long i = 0; i < timeoutcount; i++) {
+     long timeout = Random::rand32(1, 10000);
+--- a/folly/io/test/FsUtilTest.cpp
++++ b/folly/io/test/FsUtilTest.cpp
+@@ -101,7 +101,7 @@
+ 
+   create_directories(a.parent_path());
+   create_directories(a.parent_path() / "../lib");
+-  std::ofstream(a.native()) << "foobar" << std::endl;
++  std::ofstream(a) << "foobar" << std::endl;
+ 
+   EXPECT_EQ(a, canonical(a));
+   EXPECT_EQ(a, canonical_parent(b));
+--- a/folly/lang/test/ExceptionTest.cpp
++++ b/folly/lang/test/ExceptionTest.cpp
+@@ -97,8 +97,12 @@
+   auto const name = folly::pretty_name<Ex>();
+   std::string const p0 = "terminate called after throwing an instance of";
+   std::string const p1 = "terminating (due to|with) uncaught exception of type";
++  // On Windows folly::Init installs a terminate handler that prints the
++  // message instead of the C++ runtime (SignalHandlerWindows.cpp), and gtest
++  // has only simple regexes there.
+   // clang-format off
+   return
++      folly::kIsWindows ? "std::terminate called \\(" + what :
+       folly::kIsGlibcxx ? p0 + " '" + name + "'\\s+what\\(\\):\\s+" + what :
+       folly::kIsLibcpp ? p1 + " " + name + ": " + what :
+       "" /* empty regex matches anything */;
+@@ -108,6 +112,7 @@
+ static std::string message_for_terminate() {
+   // clang-format off
+   return
++      folly::kIsWindows ? "std::terminate called" :
+       folly::kIsGlibcxx ? "terminate called without an active exception" :
+       folly::kIsLibcpp ? "terminating" :
+       "" /* empty regex matches anything */;
+--- a/folly/memory/test/MallctlHelperTest.cpp
++++ b/folly/memory/test/MallctlHelperTest.cpp
+@@ -18,6 +18,7 @@
+ 
+ #if defined(FOLLY_USE_JEMALLOC) && (!defined(FOLLY_SANITIZE) || !FOLLY_SANITIZE)
+ #include <folly/memory/MallctlHelper.h>
++#include <folly/memory/Malloc.h>
+ 
+ #include <jemalloc/jemalloc.h>
+ 
+@@ -34,6 +35,11 @@
+ class MallctlHelperTest : public ::testing::Test {
+  protected:
+   void SetUp() override {
++    // mallctl*() throw unless jemalloc is the allocator in use; it is linked
++    // but not the malloc on Windows.
++    if (!usingJEMalloc()) {
++      GTEST_SKIP() << "jemalloc is not the allocator in use";
++    }
+     // Reset decay_time of arena 0 to 10 seconds.
+     ssize_t decayTime = 10;
+     EXPECT_NO_THROW(mallctlWrite(kDecayCmd, decayTime));
+--- a/folly/memory/test/UninitializedMemoryHacksTest.cpp
++++ b/folly/memory/test/UninitializedMemoryHacksTest.cpp
+@@ -396,6 +396,28 @@
+ 
+ namespace {
+ 
++std::size_t libraryVectorEndOffset(std::vector<char> const& v);
++std::size_t libraryVectorEndOffset(std::vector<double> const& v);
++
++#if defined(_LIBCPP___VECTOR_LAYOUT_H)
++// libc++ 23 keeps the members in std::__vector_layout, held as __layout_.
++template <typename Vector, auto Layout, auto End>
++struct LibraryVectorEnd {
++  friend std::size_t libraryVectorEndOffset(Vector const& v) {
++    return reinterpret_cast<char const*>(&((v.*Layout).*End)) -
++        reinterpret_cast<char const*>(&v);
++  }
++};
++
++template struct LibraryVectorEnd<
++    std::vector<char>,
++    &std::vector<char>::__layout_,
++    &std::__vector_layout<char, std::allocator<char>>::__end_>;
++template struct LibraryVectorEnd<
++    std::vector<double>,
++    &std::vector<double>::__layout_,
++    &std::__vector_layout<double, std::allocator<double>>::__end_>;
++#else
+ template <typename Vector, auto End>
+ struct LibraryVectorEnd {
+   friend std::size_t libraryVectorEndOffset(Vector const& v) {
+@@ -404,12 +426,11 @@
+   }
+ };
+ 
+-std::size_t libraryVectorEndOffset(std::vector<char> const& v);
+-std::size_t libraryVectorEndOffset(std::vector<double> const& v);
+ template struct LibraryVectorEnd<std::vector<char>, &std::vector<char>::__end_>;
+ template struct LibraryVectorEnd<
+     std::vector<double>,
+     &std::vector<double>::__end_>;
++#endif
+ 
+ // Offset of __end_ in folly's mirror, taken from an object rather than
+ // offsetof, which warns when the allocator has state.
+--- a/folly/net/detail/test/SocketFileDescriptorMapTest.cpp
++++ b/folly/net/detail/test/SocketFileDescriptorMapTest.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include <folly/net/detail/SocketFileDescriptorMap.h>
+ 
++#include <vector>
++
+ #include <folly/Portability.h>
+ #include <folly/portability/Fcntl.h>
+ #include <folly/portability/GTest.h>
+@@ -59,6 +61,23 @@
+   // which varies between platforms.
+   if (kIsWindows) {
+     auto sock3 = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++#ifdef __MINGW32__
++    std::vector<decltype(sock3)> extraSockets;
++    // On MinGW close() duplicates the handle and closes the duplicate last,
++    // so Windows hands out the duplicate's value first; take a few more.
++    while (sock3 != sock && extraSockets.size() < 8) {
++      extraSockets.push_back(sock3);
++      sock3 = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++    }
++    if (sock3 != sock) {
++      // Another handle of the process took the value; nothing to check.
++      extraSockets.push_back(sock3);
++      for (auto s : extraSockets) {
++        ::closesocket(s);
++      }
++      GTEST_SKIP() << "the socket handle value was not reused";
++    }
++#endif
+     // Nothing else is running in this context, so we should,
+     // in theory, have re-allocated the same socket/file descriptor.
+     EXPECT_EQ(sock, sock3);
+@@ -72,6 +91,11 @@
+ 
+     SocketFileDescriptorMap::close(sock3);
+     fileops::close(devNull);
++#ifdef __MINGW32__
++    for (auto s : extraSockets) {
++      ::closesocket(s);
++    }
++#endif
+   }
+ }
+ 
+--- a/folly/portability/test/PThreadTest.cpp
++++ b/folly/portability/test/PThreadTest.cpp
+@@ -174,6 +174,13 @@
+     }
+     keys.push_back(key);
+   }
++  if (ret == 0) {
++    // E.g. winpthreads allows PTHREAD_KEYS_MAX = 2^20 keys.
++    for (auto key : keys) {
++      EXPECT_EQ(pthread_key_delete(key), 0);
++    }
++    GTEST_SKIP() << "the key limit is above " << keys.size();
++  }
+   EXPECT_EQ(ret, EAGAIN);
+   for (auto key : keys) {
+     EXPECT_EQ(pthread_key_delete(key), 0);
+--- a/folly/test/ExceptionTest.cpp
++++ b/folly/test/ExceptionTest.cpp
+@@ -172,14 +172,21 @@
+   EXPECT_THROW(throwIf(true), std::runtime_error);
+ 
+   auto fn = folly::fs::path("folly/test/ExceptionTest.cpp");
+-  fn.make_preferred();
++  // __FILE__ keeps the separators of the path given to the compiler: MSVC
++  // gets backslashes, MinGW builds usually forward slashes.
++  auto preferred = fn;
++  preferred.make_preferred();
+ 
+   try {
+     throwIf(true);
+   } catch (const std::runtime_error& e) {
+     auto msg = std::string(e.what());
+     EXPECT_THAT(msg, testing::HasSubstr("Check failed: !shouldThrow"));
+-    EXPECT_THAT(msg, testing::HasSubstr(fn.string()));
++    EXPECT_THAT(
++        msg,
++        testing::AnyOf(
++            testing::HasSubstr(fn.string()),
++            testing::HasSubstr(preferred.string())));
+     auto lineNumber = msg.substr(msg.rfind(':') + 1);
+     EXPECT_TRUE(std::all_of(lineNumber.begin(), lineNumber.end(), ::isdigit));
+   }
+--- a/folly/test/FileTest.cpp
++++ b/folly/test/FileTest.cpp
+@@ -60,7 +60,7 @@
+ TEST(File, Simple) {
+   TempDir tmpd;
+   auto tmpf = tmpd.path / "foobar.txt";
+-  std::ofstream{tmpf.native()} << "hello world" << std::endl;
++  std::ofstream{tmpf} << "hello world" << std::endl;
+ 
+   // Open a file, ensure it's indeed open for reading
+   char buf = 'x';
+@@ -76,7 +76,7 @@
+ TEST(File, SimpleStringView) {
+   TempDir tmpd;
+   auto tmpf = tmpd.path / "foobar.txt";
+-  std::ofstream{tmpf.native()} << "hello world" << std::endl;
++  std::ofstream{tmpf} << "hello world" << std::endl;
+ 
+   char buf = 'x';
+   File f(std::string_view(tmpf.string()));
+--- a/folly/test/StringToFloatBenchmark.cpp
++++ b/folly/test/StringToFloatBenchmark.cpp
+@@ -120,7 +120,8 @@
+ } // namespace
+ 
+ #if defined(_WIN32)
+-constexpr auto strtod_l = _strtod_l;
++// _strtod_l is dllimport on mingw-w64, so its address is not constexpr.
++static auto const strtod_l = _strtod_l;
+ #endif
+ 
+ BENCHMARK(hardcoded_decimal_notation_STRTOFL_COPY, n) {

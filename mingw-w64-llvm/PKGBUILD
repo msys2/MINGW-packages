@@ -29,9 +29,9 @@ pkgname=(
   $( (( _clangprefix )) && echo "${MINGW_PACKAGE_PREFIX}-gcc-compat" )
   "${MINGW_PACKAGE_PREFIX}-lld"
 )
-_pkgver=22.1.8
+_pkgver=23.1.7
 pkgver=${_pkgver/-/}
-pkgrel=3
+pkgrel=1
 pkgdesc="C language family frontend for LLVM (mingw-w64)"
 arch=('any')
 mingw_arch=('mingw64' 'ucrt64' 'clang64' 'clangarm64')
@@ -64,7 +64,6 @@ source=("${_url}/${_pkgfn}.tar.xz"{,.sig}
         "0001-Fix-GetHostTriple-for-mingw-w64-in-msys.patch"
         "0002-Fix-Findzstd-on-MINGW.patch"
         "0003-add-pthread-as-system-lib-for-mingw.patch"
-        "0004-freeze-cond-in-select-of-load-fold.patch"
         # 0101-0199 -> clang
         "0101-link-pthread-with-mingw.patch"
         # 0201-0299 -> rt
@@ -73,12 +72,11 @@ source=("${_url}/${_pkgfn}.tar.xz"{,.sig}
         # 0401-0499 -> clang-tools-extra
         # 0901-0999 -> whole tree
         )
-sha256sums=('922f1817a0df7b1489272d18134ee0087a8b068828f87ac63b9861b1a9965888'
+sha256sums=('dad1251bcc0b96000c6dc68097b571b7de9794cb77c30c0adbd35d297de6923c'
             'SKIP'
             'eb03df53671df6627768141b3aaa76abe176a14e5e47911c97bec544387c4aff'
             'd77d47e37e4948f5c01ae8bc05fb4e879b6516132c5a60c7bc820c9cbbb39668'
-            '790eb0fccb4ef29c3795bceb8a62c8f4ecd0bdd6c49b2812352b04cfbc552342'
-            'cb62805ad8aa3dfbfd743dc139272ec0c985fefc8f3a1b91706554f26fb2b978'
+            'fc07b8d63ae52a31aa6cb6bcb439ebd6097249ebfe1eac0aabed26d674abb397'
             '715cb8862753854b2d9256e0b70003e2d1f57083d83eaeaf5a095fc72b8a4e26'
             'fd0253879cc5e31857f57307e6105e56493358e35d7c4540e0b476be607ab94e')
 validpgpkeys=('B6C8F98282B944E3B0D5C2530FC3042E345AD05D'  # Hans Wennborg, Google.
@@ -101,12 +99,10 @@ prepare() {
   bsdtar -xJf "${srcdir}"/${_pkgfn}.tar.xz -C "${srcdir}" || true
 
   # Patch llvm
-  # 0004 patch from https://github.com/llvm/llvm-project/pull/208683
   cd "${srcdir}"/${_pkgfn}/llvm
   apply_patch_with_msg \
     "0001-Fix-GetHostTriple-for-mingw-w64-in-msys.patch" \
-    "0002-Fix-Findzstd-on-MINGW.patch" \
-    "0004-freeze-cond-in-select-of-load-fold.patch"
+    "0002-Fix-Findzstd-on-MINGW.patch"
 
   if (( ! _clangprefix )); then
     apply_patch_with_msg \
@@ -174,7 +170,7 @@ build() {
     -DFFI_INCLUDE_DIR="${FFI_INCLUDE_DIR}")
 
   if [ "${_compiler}" == "clang" ]; then
-    export CC='clang'
+    export CC='clang --driver-mode=gcc' # temporary solution for hardlink issue caused by #32722
     export CXX='clang++'
   fi
 
@@ -293,6 +289,7 @@ package_clang() {
   if (( _clangprefix )); then
     depends+=(
       "${MINGW_PACKAGE_PREFIX}-compiler-rt=${pkgver}"
+      "${MINGW_PACKAGE_PREFIX}-libc++" # NOTE: don't depend on specific pkgver
       "${MINGW_PACKAGE_PREFIX}-lld=${pkgver}"
       "${MINGW_PACKAGE_PREFIX}-llvm-tools=${pkgver}"
       "${MINGW_PACKAGE_PREFIX}-crt"
@@ -327,15 +324,6 @@ package_clang() {
   rm -rf "${srcdir}"/clang-libs
   mkdir -p "${srcdir}"/clang-libs/${MINGW_PREFIX}/bin
   mv -f "${pkgdir}"${MINGW_PREFIX}/bin/libclang{,-cpp}.dll "${srcdir}"/clang-libs/${MINGW_PREFIX}/bin
-
-  # Try use hardlinks
-  local _alias
-  for _alias in clang++ clang-cpp ${MINGW_CHOST}-clang ${MINGW_CHOST}-clang++; do
-    if cmp "${pkgdir}${MINGW_PREFIX}/bin/clang.exe" "${pkgdir}${MINGW_PREFIX}/bin/${_alias}.exe"; then
-      rm -vf "${pkgdir}${MINGW_PREFIX}/bin/${_alias}.exe"
-      ln -v "${pkgdir}${MINGW_PREFIX}/bin/clang.exe" "${pkgdir}${MINGW_PREFIX}/bin/${_alias}.exe"
-    fi
-  done
 }
 
 package_clang-libs() {
@@ -387,7 +375,9 @@ package_clang-tools-extra() {
 package_compiler-rt() {
   pkgdesc="Runtime libraries for Clang and LLVM (mingw-w64)"
   url="https://compiler-rt.llvm.org/"
-  depends=($( (( _clangprefix )) || echo "${MINGW_PACKAGE_PREFIX}-cc-libs"))
+  if [[ ${MSYSTEM} == CLANG64 ]]; then # /clang64/bin/libclang_rt.asan_dynamic-x86_64.dll
+    depends=("${MINGW_PACKAGE_PREFIX}-libc++")
+  fi
 
   DESTDIR="${pkgdir}" cmake --install "${srcdir}"/build-${MSYSTEM}//projects/compiler-rt
   mkdir -p "${pkgdir}"${MINGW_PREFIX}/bin/
@@ -410,10 +400,9 @@ package_gcc-compat() {
 
   mkdir -p "${pkgdir}"${MINGW_PREFIX}/bin
 
-  # Use hardlinks
   local _alias
   for _alias in gcc g++ ${MINGW_CHOST}-gcc ${MINGW_CHOST}-g++; do
-    ln -vf "${srcdir}"/build-${MSYSTEM}/bin/clang.exe "${pkgdir}"${MINGW_PREFIX}/bin/${_alias}.exe
+    cp -f "${srcdir}"/build-${MSYSTEM}/bin/clang.exe "${pkgdir}"${MINGW_PREFIX}/bin/${_alias}.exe
   done
 }
 
@@ -429,7 +418,7 @@ package_lld() {
 
   DESTDIR="${pkgdir}" cmake --install "${srcdir}"/build-${MSYSTEM}/tools/lld
   if (( _clangprefix )); then
-    ln -vf "${pkgdir}"${MINGW_PREFIX}/bin/lld.exe "${pkgdir}"${MINGW_PREFIX}/bin/ld.exe
+    install -Dm755 "${pkgdir}"${MINGW_PREFIX}/bin/lld.exe "${pkgdir}"${MINGW_PREFIX}/bin/ld.exe
   fi
 
   install -Dm644 "${srcdir}"/${_pkgfn}/lld/LICENSE.TXT \
@@ -494,7 +483,7 @@ package_llvm-tools() {
 
   # Provide gcov on CLANG*
   if (( _clangprefix )) ; then
-    ln -vf "${pkgdir}"${MINGW_PREFIX}/bin/llvm-cov.exe "${pkgdir}"${MINGW_PREFIX}/bin/gcov.exe
+    cp "${pkgdir}"${MINGW_PREFIX}/bin/llvm-cov.exe "${pkgdir}"${MINGW_PREFIX}/bin/gcov.exe
   fi
 }
 

@@ -1,0 +1,213 @@
+Fibers on MinGW-w64 ARM64 (aarch64-w64-mingw32, e.g. CLANGARM64).
+
+The vendored Boost.Context had only armasm sources for ARM64 Windows, which
+GNU-style toolchains cannot assemble, and folly/external/boost-fcontext
+accepted only x86_64 there. Add GNU assembler versions of
+jump/make_arm64_aapcs_pe_armasm.asm (same code: x18 is the TEB, the stack
+limits and fiber data are switched as in the armasm sources) and use them
+for __aarch64__.
+
+--- a/folly/external/boost-fcontext/CMakeLists.txt
++++ b/folly/external/boost-fcontext/CMakeLists.txt
+@@ -61,10 +61,14 @@
+ elseif (WIN32)
+   # MinGW and other GNU-style toolchains.
+   check_symbol_exists(__x86_64__ "" FOLLY_FCONTEXT_X86_64)
+-  if (NOT FOLLY_FCONTEXT_X86_64)
+-    message(FATAL_ERROR "folly/fibers supports only x86_64 with a GNU-style toolchain on Windows")
++  check_symbol_exists(__aarch64__ "" FOLLY_FCONTEXT_AARCH64)
++  if (FOLLY_FCONTEXT_X86_64)
++    set(abi x86_64_ms_pe_clang_gas.S)
++  elseif (FOLLY_FCONTEXT_AARCH64)
++    set(abi arm64_aapcs_pe_gas.S)
++  else ()
++    message(FATAL_ERROR "folly/fibers supports only x86_64 and aarch64 with a GNU-style toolchain on Windows")
+   endif ()
+-  set(abi x86_64_ms_pe_clang_gas.S)
+ else ()
+   set(arch ${CMAKE_SYSTEM_PROCESSOR})
+   if (arch MATCHES "^(x86_64|amd64|AMD64|i[3-6]86|x86)$")
+--- /dev/null
++++ b/folly/external/boost-fcontext/jump_arm64_aapcs_pe_gas.S
+@@ -0,0 +1,116 @@
++/*
++       Copyright Edward Nevill + Oliver Kowalke 2015
++       Distributed under the Boost Software License, Version 1.0.
++          (See accompanying file LICENSE_1_0.txt or copy at
++            http://www.boost.org/LICENSE_1_0.txt)
++*/
++
++/*
++ * GNU assembler version of jump_arm64_aapcs_pe_armasm.asm, for MinGW-w64
++ * (aarch64-w64-mingw32). The code is the same.
++ *
++ *  -------------------------------------------------
++ *  | 0x0 | 0x4 | 0x8 | 0xc | 0x10| 0x14| 0x18| 0x1c|
++ *  -------------------------------------------------
++ *  |    d8     |    d9     |    d10    |    d11    |
++ *  -------------------------------------------------
++ *  | 0x20| 0x24| 0x28| 0x2c| 0x30| 0x34| 0x38| 0x3c|
++ *  -------------------------------------------------
++ *  |    d12    |    d13    |    d14    |    d15    |
++ *  -------------------------------------------------
++ *  | 0x40| 0x44| 0x48| 0x4c| 0x50| 0x54| 0x58| 0x5c|
++ *  -------------------------------------------------
++ *  |    x19    |    x20    |    x21    |    x22    |
++ *  -------------------------------------------------
++ *  | 0x60| 0x64| 0x68| 0x6c| 0x70| 0x74| 0x78| 0x7c|
++ *  -------------------------------------------------
++ *  |    x23    |    x24    |    x25    |    x26    |
++ *  -------------------------------------------------
++ *  | 0x80| 0x84| 0x88| 0x8c| 0x90| 0x94| 0x98| 0x9c|
++ *  -------------------------------------------------
++ *  |    x27    |    x28    |    FP     |     LR    |
++ *  -------------------------------------------------
++ *  | 0xa0| 0xa4| 0xa8| 0xac| 0xb0| 0xb4| 0xb8| 0xbc|
++ *  -------------------------------------------------
++ *  |   base    |   limit   |  dealloc  | fiber data|
++ *  -------------------------------------------------
++ *  | 0xc0| 0xc4| 0xc8| 0xcc|           |           |
++ *  -------------------------------------------------
++ *  |     PC    |   align   |           |           |
++ *  -------------------------------------------------
++ */
++
++.file	"jump_arm64_aapcs_pe_gas.S"
++.text
++.p2align 4
++.globl	folly_jump_fcontext
++.def	folly_jump_fcontext;	.scl	2;	.type	32;	.endef
++folly_jump_fcontext:
++    /* prepare stack for GP + FPU */
++    sub  sp, sp, #0xd0
++
++    /* save d8 - d15 */
++    stp  d8,  d9,  [sp, #0x00]
++    stp  d10, d11, [sp, #0x10]
++    stp  d12, d13, [sp, #0x20]
++    stp  d14, d15, [sp, #0x30]
++
++    /* save x19-x30 */
++    stp  x19, x20, [sp, #0x40]
++    stp  x21, x22, [sp, #0x50]
++    stp  x23, x24, [sp, #0x60]
++    stp  x25, x26, [sp, #0x70]
++    stp  x27, x28, [sp, #0x80]
++    stp  x29, x30, [sp, #0x90]
++
++    /* save LR as PC */
++    str  x30, [sp, #0xc0]
++
++    /* save current stack base and limit (x18 is the TEB) */
++    ldp  x5,  x6,  [x18, #0x08] /* TeStackBase and TeStackLimit */
++    stp  x5,  x6,  [sp, #0xa0]
++    /* save current fiber data and deallocation stack */
++    ldr  x5, [x18, #0x1478] /* TeDeallocationStack */
++    ldr  x6, [x18, #0x20] /* TeFiberData */
++    stp  x5,  x6,  [sp, #0xb0]
++
++    /* store RSP (pointing to context-data) in X0 */
++    mov  x4, sp
++
++    /* restore RSP (pointing to context-data) from X1 */
++    mov  sp, x0
++
++    /* restore stack base and limit */
++    ldp  x5,  x6,  [sp, #0xa0]
++    stp  x5,  x6,  [x18, #0x08] /* TeStackBase and TeStackLimit */
++    /* restore fiber data and deallocation stack */
++    ldp  x5,  x6,  [sp, #0xb0]
++    str  x5, [x18, #0x1478] /* TeDeallocationStack */
++    str  x6, [x18, #0x20] /* TeFiberData */
++
++    /* load d8 - d15 */
++    ldp  d8,  d9,  [sp, #0x00]
++    ldp  d10, d11, [sp, #0x10]
++    ldp  d12, d13, [sp, #0x20]
++    ldp  d14, d15, [sp, #0x30]
++
++    /* load x19-x30 */
++    ldp  x19, x20, [sp, #0x40]
++    ldp  x21, x22, [sp, #0x50]
++    ldp  x23, x24, [sp, #0x60]
++    ldp  x25, x26, [sp, #0x70]
++    ldp  x27, x28, [sp, #0x80]
++    ldp  x29, x30, [sp, #0x90]
++
++    /* return transfer_t from jump */
++    /* pass transfer_t as first arg in context function */
++    /* X0 == FCTX, X1 == DATA */
++    mov x0, x4
++
++    /* load pc */
++    ldr  x4, [sp, #0xc0]
++
++    /* restore stack from GP + FPU */
++    add  sp, sp, #0xd0
++
++    ret x4
+--- /dev/null
++++ b/folly/external/boost-fcontext/make_arm64_aapcs_pe_gas.S
+@@ -0,0 +1,62 @@
++/*
++       Copyright Edward Nevill + Oliver Kowalke 2015
++       Distributed under the Boost Software License, Version 1.0.
++          (See accompanying file LICENSE_1_0.txt or copy at
++            http://www.boost.org/LICENSE_1_0.txt)
++*/
++
++/*
++ * GNU assembler version of make_arm64_aapcs_pe_armasm.asm, for MinGW-w64
++ * (aarch64-w64-mingw32). The code is the same; see
++ * jump_arm64_aapcs_pe_gas.S for the layout of the context data.
++ */
++
++.file	"make_arm64_aapcs_pe_gas.S"
++.text
++.p2align 4
++.globl	folly_make_fcontext
++.def	folly_make_fcontext;	.scl	2;	.type	32;	.endef
++folly_make_fcontext:
++    /* save stack top address to x3 */
++    mov x3, x0
++
++    /* shift address in x0 (allocated stack) to lower 16 byte boundary */
++    and x0, x0, #~0xF
++
++    /* reserve space for context-data on context-stack */
++    sub  x0, x0, #0xd0
++
++    /* save top address of context_stack as 'base' */
++    str  x3, [x0, #0xa0]
++    /* save bottom address of context-stack as 'limit' and 'dealloction stack' */
++    sub  x3, x3, x1
++    stp  x3, x3, [x0, #0xa8]
++    /* save 0 as 'fiber data' */
++    str  xzr, [x0, #0xb8]
++
++    /* third arg of make_fcontext() == address of context-function */
++    /* store address as x19 for trampoline */
++    str  x2, [x0, #0x40]
++    /* store trampoline address as pc */
++    adr  x2, trampoline
++    str  x2, [x0, #0xc0]
++
++    /* save address of finish as return-address for context-function */
++    /* will be entered after context-function returns (LR register) */
++    adr  x1, finish
++    str  x1, [x0, #0x98]
++
++    ret  x30 /* return pointer to context-data (x0) */
++
++trampoline:
++    stp  x29, x30, [sp, #-0x10]!
++    mov  x29, sp
++    blr x19
++
++finish:
++    /* exit code is zero */
++    mov  x0, #0
++    /* exit application */
++    bl  _exit
++
++.def	_exit;	.scl	2;	.type	32;	.endef  /* standard C library function */

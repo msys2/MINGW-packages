@@ -6,10 +6,10 @@ _realname=binutils
 pkgbase=mingw-w64-${_realname}
 pkgname=("${MINGW_PACKAGE_PREFIX}-${_realname}")
 pkgver=2.47
-pkgrel=3
+pkgrel=5
 pkgdesc="A set of programs to assemble and manipulate binary and object files (mingw-w64)"
 arch=('any')
-mingw_arch=('mingw32' 'mingw64' 'ucrt64')
+mingw_arch=('mingw32' 'mingw64' 'ucrt64' 'clang64' 'clangarm64')
 url="https://www.gnu.org/software/binutils/"
 msys2_repository_url='https://sourceware.org/git/?p=binutils-gdb.git'
 msys2_references=(
@@ -17,19 +17,30 @@ msys2_references=(
 )
 license=('spdx:GPL-3.0-or-later AND GPL-2.0-or-later AND LGPL-3.0-or-later AND LGPL-2.0-or-later')
 groups=("${MINGW_PACKAGE_PREFIX}-toolchain")
-depends=("${MINGW_PACKAGE_PREFIX}-gettext-runtime"
-         "${MINGW_PACKAGE_PREFIX}-libwinpthread"
-         "${MINGW_PACKAGE_PREFIX}-zlib"
-         "${MINGW_PACKAGE_PREFIX}-zstd")
-makedepends=("${MINGW_PACKAGE_PREFIX}-cc"
-             "${MINGW_PACKAGE_PREFIX}-gettext-tools"
-             "${MINGW_PACKAGE_PREFIX}-autotools"
-             "${MINGW_PACKAGE_PREFIX}-texinfo")
+depends=(
+  $( [[ ${MSYSTEM} == CLANG* ]] || echo \
+    "${MINGW_PACKAGE_PREFIX}-gettext-runtime" \
+    "${MINGW_PACKAGE_PREFIX}-libwinpthread" )
+  "${MINGW_PACKAGE_PREFIX}-zlib"
+  "${MINGW_PACKAGE_PREFIX}-zstd"
+)
+makedepends=(
+  "bison"
+  "flex"
+  "${MINGW_PACKAGE_PREFIX}-cc"
+  $( [[ ${MSYSTEM} == CLANG* ]] || echo \
+    "${MINGW_PACKAGE_PREFIX}-gettext-tools" )
+  "${MINGW_PACKAGE_PREFIX}-autotools"
+  "${MINGW_PACKAGE_PREFIX}-texinfo"
+)
+provides=($( [[ ${MSYSTEM} == CLANG* ]] && echo "${MINGW_PACKAGE_PREFIX}-windmc"))
 source=(https://ftp.gnu.org/gnu/binutils/binutils-${pkgver}.tar.bz2{,.sig}
         0002-check-for-unusual-file-harder.patch
         2001-ld-option-to-move-default-bases-under-4GB.patch
         2003-Revert-Restore-old-behaviour-of-windres-so-that-opti.patch
         2004-ld-Prevent-_tls_used-and-_load_config_used-from-bein.patch
+        2005-Set-alignment-in-_tls_used.patch::'https://sourceware.org/git/?p=binutils-gdb.git;a=patch;h=640617d9d18eb900a8cd9c95da1569aea78b70e8'
+        2006-ld-fix-duplicate-script-detection-windows.patch
         reproducible-import-libraries.patch
         libiberty-unlink-handle-windows-nul.patch
         4000-fix-DEBUG_S_INLINEELINES.patch
@@ -40,6 +51,8 @@ sha256sums=('3068128c75cda9f898ccb4211d360246e8e195ffcc9dfb655b23ae23a54800e8'
             '9945635f4a67712616202f09cbb66cf70df01be168c2c8054c455bb58bf334dd'
             '3e3c53b0751a6389cd50dcbd7f78b52aaa55113414da01d3415592af18809702'
             '5fddd0c6e380955c2d219f173d286bae07ff23ba79afcd15aba6f29ae6dea47d'
+            'd8708b5d7acfc18b964c001bdb62d552f785da8fffd2b6709192cb24a71e6331'
+            '2e78973f84943298e72d07b1f58aa877c24a7a70dece862387453e4c427774b4'
             'a094660ec95996c00b598429843b7869037732146442af567ada9f539bd40480'
             '7ccbd418695733c50966068fa9755a6abb156f53af23701d2bc097c63e9e0030'
             '5ed35a728b956ad49a5e196ae59f681666f2754f0a4903b9280a430d7a312ea8')
@@ -71,6 +84,14 @@ prepare() {
 
   # This is required for `gcc -Wl,--gc-sections` to work with recent mingw-w64.
   apply_patch_with_msg 2004-ld-Prevent-_tls_used-and-_load_config_used-from-bein.patch
+
+  # https://sourceware.org/pipermail/binutils/2026-September/151530.html
+  apply_patch_with_msg 2005-Set-alignment-in-_tls_used.patch
+
+  # Fix false duplicate linker script error on Windows hosts (upstream bug ld/34540)
+  # https://github.com/msys2/MINGW-packages/issues/33519
+  # https://sourceware.org/bugzilla/show_bug.cgi?id=34540
+  apply_patch_with_msg 2006-ld-fix-duplicate-script-detection-windows.patch
 
   # patches for reproducibility from Debian:
   # https://salsa.debian.org/mingw-w64-team/binutils-mingw-w64/-/tree/master/debian/patches
@@ -105,6 +126,18 @@ build() {
     LDFLAGS+=" -Wl,--large-address-aware"
   fi
 
+  if [[ ${MSYSTEM} == CLANG* ]]; then
+    extra_config+=(
+      '--disable-nls'
+      '--disable-plugins'
+    )
+  else
+    extra_config+=(
+      '--enable-nls'
+      '--enable-plugins'
+    )
+  fi
+
   # XXX: make sure we link against the just built libiberty, not the system one
   # to avoid a linker error. All the ld deps contain system deps and system
   # search paths, so imho if things link against the system lib or the just
@@ -114,8 +147,6 @@ build() {
   ../binutils-"${pkgver}"/configure \
     --prefix=${MINGW_PREFIX} \
     --build=${MINGW_CHOST} \
-    --host=${MINGW_CHOST} \
-    --target=${MINGW_CHOST} \
     --disable-multilib \
     --disable-rpath \
     --disable-shared \
@@ -123,14 +154,18 @@ build() {
     --enable-deterministic-archives \
     --enable-install-libiberty \
     --enable-lto \
-    --enable-nls \
-    --enable-plugins \
     --with-libiconv-prefix=${MINGW_PREFIX} \
     --with-sysroot=${MINGW_PREFIX} \
     --with-system-zlib \
     "${extra_config[@]}"
 
-  make
+  if [[ ${MSYSTEM} == CLANG* ]]; then
+    make all-libiberty all-bfd all-opcodes
+    make configure-binutils
+    make -C binutils windmc.exe
+  else
+    make
+  fi
 }
 
 check() {
@@ -143,7 +178,13 @@ check() {
 
 package() {
   cd "${srcdir}"/build-${MSYSTEM}
-  make DESTDIR="${pkgdir}" install
+
+  if [[ ${MSYSTEM} == CLANG* ]]; then
+    install -Dm755 binutils/windmc.exe "${pkgdir}"${MINGW_PREFIX}/bin/windmc.exe
+    install -Dm755 binutils/windmc.exe "${pkgdir}"${MINGW_PREFIX}/bin/llvm-windmc.exe
+  else
+    make DESTDIR="${pkgdir}" install
+  fi
 
   install -Dm644 "${srcdir}/binutils-"${pkgver}"/COPYING"* -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}"
 
