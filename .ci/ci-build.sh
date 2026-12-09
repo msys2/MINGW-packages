@@ -86,7 +86,7 @@ for package in "${packages[@]}"; do
     cd "${package}"
     readarray -d $'\0' -t mingw_arch < <(\
         set +eo pipefail
-        mingw_arch=("mingw32" "mingw64" "ucrt64" "clang64")
+        mingw_arch=()
         . PKGBUILD
         [[ "${#mingw_arch[@]}" -gt 0 ]] && printf "%s\0" "${mingw_arch[@]}"
     )
