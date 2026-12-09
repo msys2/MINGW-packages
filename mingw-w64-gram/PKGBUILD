@@ -1,0 +1,101 @@
+# Maintainer: Maksim Bondarenkov <maksapple2306@gmail.com>
+
+_realname=gram
+pkgbase=mingw-w64-${_realname}
+pkgname="${MINGW_PACKAGE_PREFIX}-${_realname}"
+pkgver=3.7.0
+pkgrel=1
+pkgdesc="A code editor for humanoid apes and grumpy toads (mingw-w64)"
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+url='https://gram-editor.com'
+msys2_repository_url='https://codeberg.org/GramEditor/gram'
+msys2_documentation_url='https://gram-editor.com/docs'
+license=('spdx:Apache-2.0 AND GPL-3.0-or-later')
+install=gram-${MSYSTEM}.install
+msys2_references=(
+  'anitya:'
+  'archlinux: gram'
+  'aur:'
+)
+depends=("${MINGW_PACKAGE_PREFIX}-nodejs"
+         "${MINGW_PACKAGE_PREFIX}-zstd"
+         "${MINGW_PACKAGE_PREFIX}-sqlite")
+makedepends=(
+  "${MINGW_PACKAGE_PREFIX}-cmake"
+  "${MINGW_PACKAGE_PREFIX}-rust"
+  "${MINGW_PACKAGE_PREFIX}-pkgconf"
+  "${MINGW_PACKAGE_PREFIX}-efxc2"
+  'git'
+)
+optdepends=("${MINGW_PACKAGE_PREFIX}-rustup: to build extensions"
+            "${MINGW_PACKAGE_PREFIX}-clang: to build extensions"
+            "${MINGW_PACKAGE_PREFIX}-wasi-compiler-rt: to build extensions"
+            "${MINGW_PACKAGE_PREFIX}-git: for a better Git integration")
+source=("git+${msys2_repository_url}.git#tag=${pkgver}"
+        "https://codeberg.org/GramEditor/gram/pulls/800.diff"
+        "zstd-sys.tar.gz::https://static.crates.io/crates/zstd-sys/2.2.0+zstd.1.6.0/download"
+        "zstd-sys-remove-statik.patch")
+sha256sums=('e86c16e14d369fc367ba0467675b9c6614850bc909be9b69ecb5e247f9e78263'
+            'f2bf83bcd6d1cb132c9ef4bc9d524ca610870b45c4c9dc3c10b06a8e64f1444d'
+            'c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160'
+            '48f4900ceb02d3aaf9a1020f33d56629156e96759f456c0e7ca18bfcf910767b')
+
+prepare() {
+  cd "${_realname}"
+  rm rust-toolchain.toml
+
+  # fix cmd.exe shell environment capture
+  patch -p1 -i ../800.diff
+  # link system deps dynamically
+  patch -d ../zstd-sys-2.2.0+zstd.1.6.0 -i ../zstd-sys-remove-statik.patch
+  # use patched *-sys crates
+  sed -i '/\[patch\.crates-io\]/a zstd-sys.path = "../zstd-sys-2.2.0+zstd.1.6.0"' Cargo.toml
+
+  cargo update -p zstd-sys
+  cargo fetch --locked --target "${RUST_CHOST}"
+}
+
+build() {
+  cd "${_realname}"
+
+  export PROTOC="${MINGW_PREFIX}/bin/protoc.exe"
+  export PROTOC_INCLUDE="${MINGW_PREFIX}/include"
+  export OPENSSL_NO_VENDOR=1
+  export ZSTD_SYS_USE_PKG_CONFIG=1
+  export WINAPI_NO_BUNDLED_LIBRARIES=1
+  export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
+  export GRAM_UPDATE_EXPLANATION='Updates are handled by pacman'
+  # optimize release builds even more
+  export CARGO_PROFILE_RELEASE_DEBUG=0
+  export CARGO_PROFILE_RELEASE_LTO="fat"
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export RELEASE_CHANNEL="stable"
+  export RELEASE_VERSION="${pkgver} (Rev${pkgrel}, Built by MSYS2 project)"
+  # set path to our fxc compiler
+  export GPUI_FXC_PATH="${MINGW_PREFIX}/bin/fxc.exe"
+  # should be synced with .cargo/config.toml
+  export RUSTFLAGS="${RUSTFLAGS} --cfg windows_slim_errors"
+
+  cargo build --release --frozen -p gram -p cli
+}
+
+check() {
+  cd "${_realname}"
+
+  cargo test --release --frozen -p gram -p cli
+}
+
+package() {
+  install -Dm755 "${_realname}/target/release/cli" "${pkgdir}${MINGW_PREFIX}/bin/gram"
+  install -Dm755 "${_realname}/target/release/gram" "${pkgdir}${MINGW_PREFIX}/lib/gram/gram-editor"
+  # WSL script
+  install -Dm755 "${_realname}/crates/gram/resources/windows/gram.sh" "${pkgdir}${MINGW_PREFIX}/bin/gram-wsl"
+  # completions
+  local _complete="${pkgdir}${MINGW_PREFIX}/bin/gram --completions"
+  install -Dm644 <($_complete bash) "${pkgdir}${MINGW_PREFIX}/share/bash-completion/completions/${_realname}"
+  install -Dm644 <($_complete fish) "${pkgdir}${MINGW_PREFIX}/share/fish/vendor_completions.d/${_realname}.fish"
+  install -Dm644 <($_complete zsh) "${pkgdir}${MINGW_PREFIX}/share/zsh/site-functions/_${_realname}"
+
+  install -Dm644 "${_realname}"/LICENSE -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
+}

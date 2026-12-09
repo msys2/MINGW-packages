@@ -1,0 +1,145 @@
+# Maintainer: Maksim Bondarenkov <maksapple2306@gmail.com>
+
+_realname='wasmtime'
+pkgbase="mingw-w64-${_realname}"
+pkgname=(
+  "${MINGW_PACKAGE_PREFIX}-${_realname}"
+  "${MINGW_PACKAGE_PREFIX}-lib${_realname}"
+  # "${MINGW_PACKAGE_PREFIX}-${_realname}-docs"
+)
+pkgver=51.0.1
+pkgrel=1
+pkgdesc='A fast and secure runtime for WebAssembly (mingw-w64)'
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+url='https://wasmtime.dev'
+msys2_repository_url='https://github.com/bytecodealliance/wasmtime'
+msys2_references=(
+  'anitya: 243115'
+  'archlinux: wasmtime'
+  'aur:' # ignore libwasmtime
+  'cpe: cpe:/a:bytecodealliance:wasmtime'
+  'purl: pkg:cargo/wasmtime'
+)
+license=('spdx:Apache-2.0')
+depends=(
+  "${MINGW_PACKAGE_PREFIX}-zstd"
+)
+makedepends=(
+  'git'
+  "${MINGW_PACKAGE_PREFIX}-cmake"
+  "${MINGW_PACKAGE_PREFIX}-mdbook"
+  "${MINGW_PACKAGE_PREFIX}-ninja"
+  "${MINGW_PACKAGE_PREFIX}-pkgconf"
+  "${MINGW_PACKAGE_PREFIX}-rust"
+  "${MINGW_PACKAGE_PREFIX}-zstd"
+)
+source=(
+  "git+${msys2_repository_url}.git#tag=v${pkgver}"
+  "zstd-sys.tar.gz::https://static.crates.io/crates/zstd-sys/2.1.0+zstd.1.5.7/download"
+  'zstd-sys-remove-statik.patch'
+)
+sha256sums=('bd71653a5c2fbaacd3bbc428b788d9dfd2e9c2f7f2c1e7e3b78819e3342b77e8'
+            '0ef0a8027ec3ee71300ab3bcbcd0393f434aa72b91ca6d635a39941deae8eea0'
+            '48f4900ceb02d3aaf9a1020f33d56629156e96759f456c0e7ca18bfcf910767b')
+
+prepare() {
+  cd "${_realname}"
+
+  git submodule update --init --recursive
+  patch -d "../zstd-sys-2.1.0+zstd.1.5.7" -i "../zstd-sys-remove-statik.patch"
+  cat >> Cargo.toml <<END
+
+[patch.crates-io]
+zstd-sys.path = "../zstd-sys-2.1.0+zstd.1.5.7"
+END
+
+  cargo update -p zstd-sys
+  cargo fetch --locked --target "${RUST_CHOST}"
+}
+
+build() {
+  export ZSTD_SYS_USE_PKG_CONFIG=1
+  export WINAPI_NO_BUNDLED_LIBRARIES=1
+
+  local extra_config=()
+  if check_option 'debug' 'n'; then
+    extra_config+=('-DCMAKE_BUILD_TYPE=Release')
+  else
+    extra_config+=('-DCMAKE_BUILD_TYPE=Debug')
+  fi
+
+  MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
+    cmake -Wno-author \
+      -GNinja \
+      -DCMAKE_INSTALL_PREFIX="${MINGW_PREFIX}" \
+      -DBUILD_SHARED_LIBS=ON \
+      -DWASMTIME_FASTEST_RUNTIME=ON \
+      -DCMAKE_CXX_STANDARD=17 \
+      -DWASMTIME_TARGET="${RUST_CHOST}" \
+      "${extra_config[@]}" \
+      -S "${_realname}/crates/c-api" \
+      -B "build-${MSYSTEM}"
+
+  cmake --build "build-${MSYSTEM}"
+
+  cargo build \
+    --frozen \
+    --profile fastest-runtime \
+    -p wasmtime-cli \
+    --manifest-path "${_realname}/Cargo.toml"
+
+  #mdbook build "${_realname}/docs"
+}
+
+check() {
+  cd "${_realname}"
+
+  cargo test --frozen --profile fastest-runtime -p wasmtime-cli
+}
+
+package_wasmtime() {
+  cd "${_realname}"
+
+  cargo install \
+    --offline \
+    --no-track \
+    --frozen \
+    --path . \
+    --root "${pkgdir}${MINGW_PREFIX}" \
+    --profile fastest-runtime
+
+  install -Dm644 LICENSE "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+}
+
+package_libwasmtime() {
+  pkgdesc+=' (C-API)'
+  conflicts=(
+    "${MINGW_PACKAGE_PREFIX}-libwasmer"
+  )
+  options=('!staticlibs')
+
+  DESTDIR="${pkgdir}" cmake --install "build-${MSYSTEM}"
+  install -d "${pkgdir}${MINGW_PREFIX}/bin"
+
+  mv "${pkgdir}${MINGW_PREFIX}/lib/wasmtime.dll" "${pkgdir}${MINGW_PREFIX}/bin/wasmtime.dll"
+
+  install -Dm644 "${_realname}/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/lib${_realname}/LICENSE"
+}
+
+# package_wasmtime-docs() {
+#   pkgdesc+=" (Documentation)"
+#   depends=()
+
+#   install -d "${pkgdir}${MINGW_PREFIX}/share/doc/${_realname}/html/"
+#   cp -r -t "${pkgdir}${MINGW_PREFIX}/share/doc/${_realname}/html/" "${_realname}"/docs/book/*
+# }
+
+# vim: set ft=bash :
+
+# generate wrappers
+for _name in "${pkgname[@]}"; do
+  _short="package_${_name#${MINGW_PACKAGE_PREFIX}-}"
+  _func="$(declare -f "${_short}")"
+  eval "${_func/#${_short}/package_${_name}}"
+done

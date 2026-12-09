@@ -1,0 +1,197 @@
+Fixes for issues reported by static analyzers: uninitialized members,
+missing return statements, self-assignment, wrong sizeof, postfix
+operators returning references, integer overflow in a size computation.
+
+--- a/folly/CancellationToken.cpp
++++ b/folly/CancellationToken.cpp
+@@ -80,7 +80,7 @@
+ 
+   lock();
+ 
+-  if (callback->prevNext_ != nullptr) {
++  if (callback && callback->prevNext_ != nullptr) {
+     // Still registered in the list => not yet executed.
+     // Just remove it from the list.
+     *callback->prevNext_ = callback->next_;
+--- a/folly/Executor.h
++++ b/folly/Executor.h
+@@ -461,8 +461,8 @@
+ }
+ 
+ struct ExecutorBlockingContext {
+-  bool forbid;
+-  bool allowTerminationOnBlocking;
++  bool forbid = false;
++  bool allowTerminationOnBlocking = false;
+   Executor* ex = nullptr;
+   std::string_view tag;
+ };
+@@ -471,7 +471,7 @@
+     "non-standard layout");
+ 
+ struct ExecutorBlockingList {
+-  ExecutorBlockingList* prev;
++  ExecutorBlockingList* prev = nullptr;
+   ExecutorBlockingContext curr;
+ };
+ static_assert(
+--- a/folly/Expected.h
++++ b/folly/Expected.h
+@@ -86,6 +86,7 @@
+     requires std::is_assignable_v<Error&, Other&&>
+   Unexpected& operator=(Unexpected<Other> that) {
+     error_ = std::move(that.error());
++    return *this;
+   }
+ 
+   /**
+--- a/folly/FBString.h
++++ b/folly/FBString.h
+@@ -272,6 +272,7 @@
+   }
+ 
+   fbstring_core& operator=(const fbstring_core& rhs) = delete;
++  fbstring_core& operator=(fbstring_core&& rhs) = delete;
+ 
+   fbstring_core(fbstring_core&& goner) noexcept {
+     // Take goner's guts
+--- a/folly/ScopeGuard.h
++++ b/folly/ScopeGuard.h
+@@ -178,6 +178,7 @@
+   }
+ 
+   void* operator new(std::size_t) = delete;
++  void operator delete(void*) = delete;
+ 
+   constexpr void execute() noexcept(InvokeNoexcept) {
+     //  no exception can be thrown under constant evaluation, so the
+--- a/folly/String.cpp
++++ b/folly/String.cpp
+@@ -204,9 +204,9 @@
+   }
+ 
+   // Couldn't fit.  Heap allocate a buffer, oh well.
+-  std::unique_ptr<char[]> heap_buffer(new char[size_t(bytes_used + 1)]);
++  std::unique_ptr<char[]> heap_buffer(new char[size_t(bytes_used) + 1]);
+   int final_bytes_used = stringAppendfImplHelper(
+-      heap_buffer.get(), size_t(bytes_used + 1), format, args);
++      heap_buffer.get(), size_t(bytes_used) + 1, format, args);
+   if (final_bytes_used < 0) {
+     throw std::runtime_error(
+         to<std::string>(
+--- a/folly/ThreadLocal.h
++++ b/folly/ThreadLocal.h
+@@ -350,7 +350,7 @@
+         return *this;
+       }
+ 
+-      Iterator& operator++(int) {
++      Iterator operator++(int) {
+         Iterator copy(*this);
+         increment();
+         return copy;
+@@ -361,7 +361,7 @@
+         return *this;
+       }
+ 
+-      Iterator& operator--(int) {
++      Iterator operator--(int) {
+         Iterator copy(*this);
+         decrement();
+         return copy;
+@@ -413,6 +413,7 @@
+       swap(id_, other.id_);
+       wlockedThreadEntrySet_.unlock();
+       swap(wlockedThreadEntrySet_, other.wlockedThreadEntrySet_);
++      return *this;
+     }
+ 
+     Accessor() = default;
+--- a/folly/Try-inl.h
++++ b/folly/Try-inl.h
+@@ -251,6 +251,9 @@
+ }
+ 
+ Try<void>& Try<void>::operator=(const Try<void>& t) noexcept {
++  if (this == &t) {
++    return *this;
++  }
+   if (t.hasException()) {
+     if (hasException()) {
+       this->e_ = t.e_;
+--- a/folly/futures/detail/Core.h
++++ b/folly/futures/detail/Core.h
+@@ -555,7 +555,7 @@
+   KeepAliveOrDeferred executor_;
+   Context context_;
+   std::atomic<uintptr_t> interrupt_{}; // see InterruptMask, InterruptState
+-  CoreBase* proxy_;
++  CoreBase* proxy_{nullptr};
+ };
+ 
+ template <typename T>
+--- a/folly/io/IOBuf.cpp
++++ b/folly/io/IOBuf.cpp
+@@ -495,7 +495,7 @@
+       prev_(this) {
+   // do not allow only user data without a freeFn
+   // since we use that for folly::sizedFree
+-  DCHECK(!userData || (userData && freeFn));
++  DCHECK(!userData || freeFn);
+ 
+   auto rollback = makeGuard([&] { //
+     takeOwnershipError(freeOnError, buf, freeFn, userData);
+@@ -546,7 +546,7 @@
+   // do not allow only user data without a freeFn
+   // since we use that for folly::sizedFree
+   DCHECK(
+-      !userData || (userData && freeFn) ||
++      !userData || freeFn ||
+       (userData && !freeFn && (option == TakeOwnershipOption::STORE_SIZE)));
+ 
+   HeapFullStorage* storage = nullptr;
+--- a/folly/io/async/EventBaseManager.h
++++ b/folly/io/async/EventBaseManager.h
+@@ -105,6 +105,9 @@
+     EventBaseInfo(EventBase* evb, bool owned)
+         : eventBase(evb), isOwned(owned) {}
+ 
++    EventBaseInfo(const EventBaseInfo&) = delete;
++    EventBaseInfo& operator=(const EventBaseInfo&) = delete;
++
+     ~EventBaseInfo() {
+       if (isOwned) {
+         delete eventBase;
+--- a/folly/io/async/NotificationQueue.h
++++ b/folly/io/async/NotificationQueue.h
+@@ -214,7 +214,7 @@
+     NotificationQueue* queue_;
+     bool* destroyedFlagPtr_;
+     uint32_t maxReadAtOnce_;
+-    EventBase* base_;
++    EventBase* base_{nullptr};
+     bool active_{false};
+   };
+ 
+--- a/folly/memory/ReentrantAllocator.cpp
++++ b/folly/memory/ReentrantAllocator.cpp
+@@ -187,7 +187,7 @@
+     auto const prev = std::exchange(head, head->next);
+     reentrant_deallocate(prev, meta_->block_size);
+   }
+-  reentrant_deallocate(meta_, sizeof(meta_));
++  reentrant_deallocate(meta_, sizeof(*meta_));
+   meta_ = nullptr;
+ }
+ 
+--- a/folly/synchronization/HazptrObj.h
++++ b/folly/synchronization/HazptrObj.h
+@@ -97,7 +97,7 @@
+ 
+   static constexpr uintptr_t kTagBit = 1u;
+ 
+-  ReclaimFnPtr reclaim_;
++  ReclaimFnPtr reclaim_{nullptr};
+   Obj* next_;
+   uintptr_t cohort_tag_;
+ 

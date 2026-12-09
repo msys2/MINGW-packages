@@ -1,0 +1,576 @@
+Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
+
+* cmake/folly-deps.cmake: use the CMake config packages of fast_float,
+  gflags, glog, libevent, OpenSSL, BZip2, lz4, zstd and Snappy instead of
+  folly's Find modules and FetchContent fallbacks; link Boost statically on
+  every Windows toolchain; enable backtrace only when <execinfo.h> exists.
+  On Windows link jemalloc explicitly (it is built with the je_ prefix there
+  and weak symbols do not resolve against DLLs) and link dbghelp, which
+  SignalHandlerWindows.cpp needs and FollyCompilerMSVC.cmake adds for MSVC
+  only.
+* CMakeLists.txt: GCC on MinGW has no usable weak symbols.
+* CMakeLists.txt: new option FOLLY_MINGW_WIN32_THREADS (default ON for
+  MinGW clang, unavailable with GCC whose libstdc++ is built on winpthreads):
+  build folly on its Win32 threading layer instead of winpthreads, with
+  FOLLY_HAVE_PTHREAD=0 and without -pthread. libwinpthread is only used by
+  the configure checks; FollyConfigChecks.cmake skips pthread_atfork then.
+* CMakeLists.txt: build the futures tests on Windows too (FutureTest,
+  TimekeeperTest, WindowTest were WINDOWS_DISABLED) and add the ones the
+  upstream list misses (SemiFuture, Cleanup, ConversionOperator, Heap/
+  ThreadWheel/Manual timekeeper).
+* FBBuildOptions.cmake: honour USE_STATIC_DEPS_ON_UNIX on MinGW as well.
+* logging/example: link ws2_32.
+
+--- a/cmake/folly-config.cmake.in
++++ b/cmake/folly-config.cmake.in
+@@ -34,7 +34,18 @@
+ set(FOLLY_LIBRARIES Folly::folly)
+ 
+ # Find folly's dependencies
+-find_dependency(fmt)
++find_dependency(fmt CONFIG)
++find_dependency(FastFloat CONFIG)
++set(GFLAGS_USE_TARGET_NAMESPACE ON)
++find_dependency(gflags CONFIG)
++find_dependency(glog CONFIG)
++find_dependency(Libevent CONFIG)
++find_dependency(ZLIB)
++#find_dependency(BZip2 CONFIG)
++#find_dependency(lz4 CONFIG)
++find_dependency(zstd CONFIG)
++find_dependency(Snappy CONFIG)
++find_dependency(sodium)
+ 
+ # Boost is optional, and only folly/cli's ProgramOptions and the libraries
+ # that need Boost.Regex link it: program_options if folly built the first and
+--- a/cmake/folly-deps.cmake
++++ b/cmake/folly-deps.cmake
+@@ -43,7 +43,7 @@
+     CACHE STRING "Whether to link against boost statically or dynamically.")
+ if ("${BOOST_LINK_STATIC}" STREQUAL "auto")
+   # Default to linking boost statically on Windows with MSVC
+-  if (MSVC)
++  if (WIN32)
+     set(FOLLY_BOOST_LINK_STATIC ON)
+   else ()
+     set(FOLLY_BOOST_LINK_STATIC OFF)
+@@ -102,214 +102,71 @@
+                  "FOLLY_FETCH_BOOST to fetch it.")
+ endif ()
+ 
+-find_package(FastFloat MODULE)
+-if (NOT FASTFLOAT_FOUND)
+-  # Conv.h checks the same macros. Conv.cpp calls the long double overload
+-  # only where __cpp_lib_to_chars promises it; libc++ has none.
+-  check_cxx_source_compiles(
+-    "
+-    #include <charconv>
+-    #if defined(__cpp_lib_to_chars)
+-    #define LONG_DOUBLE 1
+-    #elif _LIBCPP_VERSION >= 200000 && _LIBCPP_AVAILABILITY_HAS_FROM_CHARS_FLOATING_POINT
+-    #define LONG_DOUBLE 0
+-    #else
+-    #error no floating-point std::from_chars
+-    #endif
+-    int main() {
+-      const char s[] = \"1.5\";
+-      float f = 0;
+-      double d = 0;
+-      auto general = std::chars_format::general;
+-      int failures = 0;
+-      failures += std::from_chars(s, s + 3, f, general).ec != std::errc();
+-      failures += std::from_chars(s, s + 3, d, general).ec != std::errc();
+-    #if LONG_DOUBLE
+-      long double ld = 0;
+-      failures += std::from_chars(s, s + 3, ld, general).ec != std::errc();
+-    #endif
+-      return failures;
+-    }"
+-    FOLLY_HAVE_FLOAT_FROM_CHARS)
+-endif ()
+-set(FOLLY_HAVE_FAST_FLOAT ON)
+-if (FASTFLOAT_FOUND)
+-  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${FASTFLOAT_INCLUDE_DIR})
+-elseif (FOLLY_HAVE_FLOAT_FROM_CHARS)
++find_package(FastFloat CONFIG REQUIRED)
++if (TARGET FastFloat::fast_float)
++  list(APPEND FOLLY_LINK_LIBRARIES FastFloat::fast_float)
++  set(FOLLY_HAVE_FAST_FLOAT ON)
++else ()
+   set(FOLLY_HAVE_FAST_FLOAT OFF)
+   message(STATUS "fast_float not found, parsing floating-point numbers with "
+                  "std::from_chars, which is several times slower")
+-else ()
+-  # fast_float asks for cmake_minimum_required 3.9, which is deprecated and
+-  # leaves CMP0077 OLD, so its option() calls would clear the two settings
+-  # below. 3.13 is where that policy arrived.
+-  set(CMAKE_POLICY_VERSION_MINIMUM 3.13)
+-  set(FASTFLOAT_TEST OFF)
+-  set(FASTFLOAT_SANITIZE OFF)
+-  folly_fetch_from_manifest(FastFloat fast_float)
+-  unset(CMAKE_POLICY_VERSION_MINIMUM)
+-  # Header-only, and Conv.cpp selects it with __has_include, so only the
+-  # include directory matters.
+-  FetchContent_GetProperties(FastFloat SOURCE_DIR folly_fast_float_source_dir)
+-  if (NOT folly_fast_float_source_dir)
+-    message(FATAL_ERROR "fast_float was fetched but not populated")
+-  endif ()
+-  list(APPEND FOLLY_INCLUDE_DIRECTORIES
+-       "${folly_fast_float_source_dir}/include")
+ endif ()
+ 
+ # gflags is optional: without it, folly/portability/GFlags.h defines folly's
+ # flags as plain variables. The tests and benchmarks use gflags directly, so
+ # they still need it.
+-find_package(Gflags MODULE)
+-if (NOT LIBGFLAGS_FOUND AND (BUILD_TESTS OR BUILD_BENCHMARKS))
+-  # As a subproject gflags builds only its single-threaded library.
+-  set(GFLAGS_BUILD_gflags_LIB ON)
+-  set(GFLAGS_BUILD_gflags_nothreads_LIB OFF)
+-  # gflags builds a static library even for a shared build, and its `gflags`
+-  # aliases prefer it. Every shared library linking an alias then embeds its
+-  # own copy, and the second copy to register its flags aborts the process.
+-  if (BUILD_SHARED_LIBS)
+-    set(GFLAGS_BUILD_STATIC_LIBS OFF)
++set(GFLAGS_USE_TARGET_NAMESPACE ON)
++find_package(gflags REQUIRED)
++set(FOLLY_HAVE_LIBGFLAGS ${gflags_FOUND})
++if(gflags_FOUND)
++  if (TARGET gflags::gflags)
++    get_target_property(LIBGFLAGS_LIBRARY gflags::gflags IMPORTED_LOCATION)
++    if (NOT LIBGFLAGS_LIBRARY)
++      get_target_property(LIBGFLAGS_LIBRARY gflags::gflags IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "gflags::gflags library: ${LIBGFLAGS_LIBRARY}")
+   endif ()
+-  folly_fetch_from_manifest(gflags gflags)
+-  # FindGflags reports through variables; the subproject alias already carries
+-  # the generated include directory, so only the library needs one. Clear the
+-  # failed find_path() result so it is not used as an include directory.
+-  set(LIBGFLAGS_LIBRARY gflags)
+-  set(LIBGFLAGS_INCLUDE_DIR "")
+-  set(LIBGFLAGS_FOUND ON)
+-  set_property(
+-    GLOBAL APPEND PROPERTY FOLLY_BUILD_LOCAL_TARGETS gflags gflags_static
+-                           gflags::gflags gflags::gflags_static)
+-endif ()
+-# folly-config.cmake.in substitutes this, so it has to be a literal ON or OFF.
+-if (LIBGFLAGS_FOUND)
+-  set(FOLLY_HAVE_LIBGFLAGS ON)
+-  list(APPEND FOLLY_LINK_LIBRARIES ${LIBGFLAGS_LIBRARY})
+-  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LIBGFLAGS_INCLUDE_DIR})
+-  set(FOLLY_LIBGFLAGS_LIBRARY ${LIBGFLAGS_LIBRARY})
+-  set(FOLLY_LIBGFLAGS_INCLUDE ${LIBGFLAGS_INCLUDE_DIR})
+-else ()
+-  set(FOLLY_HAVE_LIBGFLAGS OFF)
+-endif ()
++  list(APPEND FOLLY_LINK_LIBRARIES gflags::gflags)
++  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${gflags_INCLUDE_DIR})
++endif()
+ 
+-find_package(Glog MODULE)
+-if (GLOG_FOUND)
+-  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${GLOG_INCLUDE_DIR})
+-  # Glog 0.7+ requires GLOG_USE_GLOG_EXPORT to be defined so that headers
+-  # include glog/export.h which defines GLOG_EXPORT.
+-  if (EXISTS "${GLOG_INCLUDE_DIR}/glog/export.h")
+-    list(APPEND FOLLY_CXX_FLAGS -DGLOG_USE_GLOG_EXPORT)
+-  endif ()
+-else ()
+-  # glog runs include(CTest), which would turn testing on for the whole
+-  # superproject. CMP0077 makes the option() inside it defer to this.
+-  set(folly_saved_build_testing "${BUILD_TESTING}")
+-  set(BUILD_TESTING OFF)
+-  # glog asks for `gflags` in lower case, which on a case-insensitive
+-  # filesystem matches the FindGflags.cmake on our module path and warns.
+-  # Config mode resolves the gflags fetched above on either filesystem.
+-  set(folly_saved_prefer_config "${CMAKE_FIND_PACKAGE_PREFER_CONFIG}")
+-  set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ON)
+-  folly_fetch_from_manifest(glog glog)
+-  if (folly_saved_prefer_config STREQUAL "")
+-    unset(CMAKE_FIND_PACKAGE_PREFER_CONFIG)
+-  else()
+-    set(CMAKE_FIND_PACKAGE_PREFER_CONFIG "${folly_saved_prefer_config}")
+-  endif()
+-  if (folly_saved_build_testing STREQUAL "")
+-    unset(BUILD_TESTING)
+-  else ()
+-    set(BUILD_TESTING "${folly_saved_build_testing}")
++find_package(glog REQUIRED)
++set(FOLLY_HAVE_LIBGLOG ${glog_FOUND})
++if(glog_FOUND)
++  if (TARGET glog::glog)
++    get_target_property(GLOG_LIBRARY glog::glog IMPORTED_LOCATION)
++    if (NOT GLOG_LIBRARY)
++      get_target_property(GLOG_LIBRARY glog::glog IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "glog::glog library: ${GLOG_LIBRARY}")
+   endif ()
+-  # glog exports its whole src/, which puts internal headers on the include
+-  # path of everything linking glog::glog -- folly/Demangle.cpp probes for
+-  # libiberty's <demangle.h> and finds glog's. Export only the glog/ directory,
+-  # completed with the public headers that are not generated into it.
+-  FetchContent_GetProperties(
+-    glog
+-    SOURCE_DIR folly_glog_source_dir
+-    BINARY_DIR folly_glog_binary_dir)
+-  file(GLOB folly_glog_headers "${folly_glog_source_dir}/src/glog/*.h")
+-  file(COPY ${folly_glog_headers} DESTINATION "${folly_glog_binary_dir}/glog")
+-  set_property(
+-    TARGET glog
+-    PROPERTY INTERFACE_INCLUDE_DIRECTORIES
+-             "$<BUILD_INTERFACE:${folly_glog_binary_dir}>"
+-             "$<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}>")
+-  # folly's granular libraries name ${GLOG_LIBRARIES} in their EXPORTED_DEPS.
+-  set(GLOG_LIBRARIES glog::glog)
+-  # A project built alongside folly gets FindGlog's variables from here. The
+-  # redirect that OVERRIDE_FIND_PACKAGE writes sets none of them, and the search
+-  # above left GLOG_INCLUDE_DIR NOTFOUND in the cache.
+-  file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/glog-extra.cmake"
+-"set(GLOG_FOUND TRUE)
+-set(GLOG_INCLUDE_DIR \"${folly_glog_binary_dir}\")
+-set(GLOG_INCLUDE_DIRS \"${folly_glog_binary_dir}\")
+-set(GLOG_LIBRARY glog::glog)
+-set(GLOG_LIBRARIES glog::glog)
+-")
+-  set_property(GLOBAL APPEND PROPERTY FOLLY_BUILD_LOCAL_TARGETS glog glog::glog)
+-endif ()
+-set(FOLLY_HAVE_LIBGLOG ON)
+-list(APPEND FOLLY_LINK_LIBRARIES glog::glog)
++  list(APPEND FOLLY_LINK_LIBRARIES glog::glog)
++  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${GLOG_INCLUDE_DIR})
++  set(GLOG_LIBRARIES ${GLOG_LIBRARY})
++endif()
+ 
+-find_package(LibEvent MODULE)
+-if (NOT LibEvent_FOUND)
+-  set(EVENT__DISABLE_TESTS ON)
+-  set(EVENT__DISABLE_BENCHMARK ON)
+-  set(EVENT__DISABLE_SAMPLES ON)
+-  set(EVENT__DISABLE_REGRESS ON)
+-  # libevent declares this with set(CACHE), not option(), so a plain variable
+-  # would be dropped on the configure that creates the cache entry.
+-  set(EVENT__LIBRARY_TYPE
+-      STATIC
+-      CACHE STRING "libevent library type")
+-  # libevent also FORCEs CMAKE_BUILD_TYPE to Release when it is unset, which
+-  # would choose the build type for the whole superproject.
+-  set(folly_saved_build_type "${CMAKE_BUILD_TYPE}")
+-  folly_fetch_from_manifest(LibEvent libevent)
+-  if (NOT folly_saved_build_type)
+-    set(CMAKE_BUILD_TYPE
+-        ""
+-        CACHE STRING "Choose the type of build." FORCE)
+-  endif ()
+-  # FindLibEvent reports through variables. These cover the same sources as the
+-  # combined `event` target, but unlike it they carry the include directories
+-  # and are exported, which install(EXPORT folly) requires. The cache entry
+-  # above is a default, so follow whichever variant libevent ended up building.
+-  if (TARGET event_core_static)
+-    set(LIBEVENT_LIB event_core_static event_extra_static)
+-  else ()
+-    set(LIBEVENT_LIB event_core_shared event_extra_shared)
++find_package(Libevent CONFIG REQUIRED)
++set(FOLLY_HAVE_LIBEVENT ${Libevent_FOUND})
++if(Libevent_FOUND)
++  if (TARGET libevent::core)
++    get_target_property(LIBEVENT_CORE_LIBRARY libevent::core IMPORTED_LOCATION)
++    if (NOT LIBEVENT_CORE_LIBRARY)
++      get_target_property(LIBEVENT_CORE_LIBRARY libevent::core IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "libevent::core library: ${LIBEVENT_CORE_LIBRARY}")
+   endif ()
+-  # The targets carry the include directories; clear the failed find_path()
+-  # result.
+-  set(LIBEVENT_INCLUDE_DIR "")
+-  # folly_deps doesn't link the targets, but folly's sources still need their
+-  # include directories: a shared build compiles them without following
+-  # folly_ext_event.
+-  foreach (folly_libevent_target IN LISTS LIBEVENT_LIB)
+-    list(
+-      APPEND
+-      FOLLY_BUILD_INCLUDE_DIRECTORIES
+-      "$<TARGET_PROPERTY:${folly_libevent_target},INTERFACE_INCLUDE_DIRECTORIES>"
+-    )
+-  endforeach ()
+-  # As for glog, a project built alongside folly gets FindLibEvent's variables
+-  # from here, or it reads the NOTFOUND results cached above.
+-  file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/libevent-extra.cmake"
+-"set(LIBEVENT_LIB ${LIBEVENT_LIB})
+-set(LIBEVENT_INCLUDE_DIR \"\")
+-")
+-  set_property(GLOBAL APPEND PROPERTY FOLLY_BUILD_LOCAL_TARGETS ${LIBEVENT_LIB})
+-endif ()
++  set(LIBEVENT_LIBS libevent::core libevent::extra)
++  if(NOT WIN32)
++    list(APPEND LIBEVENT_LIBS libevent::pthreads)
++  endif()
++  list(APPEND FOLLY_LINK_LIBRARIES ${LIBEVENT_LIBS})
++  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LIBEVENT_INCLUDE_DIR})
++endif()
+ # EventBase's headers call into libevent.
+-folly_add_external_library(event MONOLITH_PUBLIC LIBRARIES ${LIBEVENT_LIB})
+-list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LIBEVENT_INCLUDE_DIR})
++folly_add_external_library(event MONOLITH_PUBLIC LIBRARIES ${LIBEVENT_LIBS})
+ 
+ find_package(ZLIB MODULE)
++set(ZLIB_LIBRARIES ZLIB::ZLIB)
+ set(FOLLY_HAVE_LIBZ ${ZLIB_FOUND})
+ if (ZLIB_FOUND)
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${ZLIB_INCLUDE_DIRS})
+@@ -463,7 +320,8 @@
+   # A parent project that found OpenSSL leaves OPENSSL_FOUND set here.
+   set(OPENSSL_FOUND OFF)
+ else ()
+-  find_package(OpenSSL 1.1.1 MODULE)
++  find_package(OpenSSL CONFIG REQUIRED)
++  message(STATUS "OpenSSL library: ${OPENSSL_LIBRARIES}")
+ endif ()
+ # FOLLY_HAVE_OPENSSL decides which libraries are built. Only a system copy
+ # reaches folly's export set, so only then does a consumer have to find it.
+@@ -498,9 +356,16 @@
+   list(REMOVE_ITEM CMAKE_REQUIRED_LIBRARIES ${ZLIB_LIBRARIES})
+ endif ()
+ 
+-find_package(BZip2 MODULE)
+-set(FOLLY_HAVE_LIBBZ2 ${BZIP2_FOUND})
+-if (BZIP2_FOUND)
++find_package(BZip2 CONFIG)
++set(FOLLY_HAVE_LIBBZ2 ${BZip2_FOUND})
++if (BZip2_FOUND)
++  if (TARGET BZip2::BZip2)
++    get_target_property(BZIP2_LIBRARIES BZip2::BZip2 IMPORTED_LOCATION)
++    if (NOT BZIP2_LIBRARIES)
++      get_target_property(BZIP2_LIBRARIES BZip2::BZip2 IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "BZip2::BZip2 library: ${BZIP2_LIBRARIES}")
++  endif ()
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${BZIP2_INCLUDE_DIRS})
+ endif ()
+ folly_add_external_library(bz2 LIBRARIES ${BZIP2_LIBRARIES})
+@@ -512,23 +377,38 @@
+ endif ()
+ folly_add_external_library(lzma LIBRARIES ${LIBLZMA_LIBRARIES})
+ 
+-find_package(LZ4 MODULE)
+-set(FOLLY_HAVE_LIBLZ4 ${LZ4_FOUND})
+-if (LZ4_FOUND)
++find_package(lz4 CONFIG)
++set(FOLLY_HAVE_LIBLZ4 ${lz4_FOUND})
++if (lz4_FOUND)
++  if (TARGET lz4::lz4)
++    get_target_property(LZ4_LIBRARY lz4::lz4 IMPORTED_LOCATION)
++    if (NOT LZ4_LIBRARY)
++      get_target_property(LZ4_LIBRARY lz4::lz4 IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "lz4::lz4 library: ${LZ4_LIBRARY}")
++  endif ()
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LZ4_INCLUDE_DIR})
+ endif ()
+ folly_add_external_library(lz4 LIBRARIES ${LZ4_LIBRARY})
+ 
+-find_package(Zstd MODULE)
++find_package(ZSTD CONFIG COMPONENTS zstd::libzstd)
++set(ZSTD_LIBRARY zstd::libzstd)
+ set(FOLLY_HAVE_LIBZSTD ${ZSTD_FOUND})
+ if (ZSTD_FOUND)
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${ZSTD_INCLUDE_DIR})
+ endif ()
+ folly_add_external_library(zstd LIBRARIES ${ZSTD_LIBRARY})
+ 
+-find_package(Snappy MODULE)
+-set(FOLLY_HAVE_LIBSNAPPY ${SNAPPY_FOUND})
+-if (SNAPPY_FOUND)
++find_package(Snappy CONFIG)
++set(FOLLY_HAVE_LIBSNAPPY ${Snappy_FOUND})
++if(Snappy_FOUND)
++  if (TARGET Snappy::snappy)
++    get_target_property(SNAPPY_LIBRARY Snappy::snappy IMPORTED_LOCATION)
++    if (NOT SNAPPY_LIBRARY)
++      get_target_property(SNAPPY_LIBRARY Snappy::snappy IMPORTED_LOCATION_RELEASE)
++    endif ()
++    message(STATUS "Snappy::snappy library: ${SNAPPY_LIBRARY}")
++  endif ()
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${SNAPPY_INCLUDE_DIR})
+ endif ()
+ folly_add_external_library(snappy LIBRARIES ${SNAPPY_LIBRARY})
+@@ -554,6 +434,24 @@
+ list(APPEND FOLLY_LINK_LIBRARIES ${CMAKE_DL_LIBS})
+ list(APPEND CMAKE_REQUIRED_LIBRARIES ${CMAKE_DL_LIBS})
+ 
++# On Windows jemalloc cannot interpose malloc and weak symbols do not resolve
++# against DLLs, so folly calls its je_* API directly and has to link it.
++# Public: inline functions in folly/memory/Malloc.h call into it.
++if (WIN32)
++  find_path(JEMALLOC_INCLUDE_DIR jemalloc/jemalloc.h)
++  find_library(JEMALLOC_LIBRARY NAMES jemalloc)
++  if (JEMALLOC_INCLUDE_DIR AND JEMALLOC_LIBRARY)
++    message(STATUS "Found jemalloc: ${JEMALLOC_LIBRARY}")
++    list(APPEND FOLLY_LINK_LIBRARIES ${JEMALLOC_LIBRARY})
++  endif ()
++endif ()
++
++# SignalHandlerWindows.cpp uses DbgHelp; FollyCompilerMSVC.cmake adds it for
++# MSVC only.
++if (WIN32 AND NOT MSVC)
++  list(APPEND FOLLY_LINK_LIBRARIES dbghelp)
++endif ()
++
+ if (PYTHON_EXTENSIONS)
+   find_package(
+     Python3
+@@ -584,7 +482,12 @@
+ endif ()
+ folly_add_external_library(backtrace LIBRARIES ${folly_backtrace_libraries})
+ 
+-set(FOLLY_HAVE_BACKTRACE ${Backtrace_FOUND})
++CHECK_INCLUDE_FILE_CXX(execinfo.h FOLLY_HAVE_EXECINFO)
++if(FOLLY_HAVE_EXECINFO)
++  set(FOLLY_HAVE_BACKTRACE ${Backtrace_FOUND})
++else()
++  set(FOLLY_HAVE_BACKTRACE OFF)
++endif()
+ # folly reads DWARF itself and needs no library for it, only ELF. It has not
+ # been validated on FreeBSD.
+ if (CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -180,12 +180,29 @@
+ 
+ include(GNUInstallDirs)
+ 
+-set(CMAKE_THREAD_PREFER_PTHREAD ON)
+-set(THREADS_PREFER_PTHREAD_FLAG ON)
+-find_package(Threads REQUIRED)
+-set(FOLLY_HAVE_PTHREAD "${CMAKE_USE_PTHREADS_INIT}")
+-list(APPEND CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+-list(APPEND FOLLY_LINK_LIBRARIES Threads::Threads)
++# MinGW-w64 clang uses libc++ on Win32 threads, so folly can use its own Win32
++# threading layer (as with MSVC) instead of winpthreads. GCC's libstdc++ is
++# built on winpthreads, so it has to stay on pthreads.
++if (MINGW AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
++  option(FOLLY_MINGW_WIN32_THREADS
++         "Use Win32 threads instead of winpthreads on MinGW-w64 clang" ON)
++else ()
++  set(FOLLY_MINGW_WIN32_THREADS OFF)
++endif ()
++if (FOLLY_MINGW_WIN32_THREADS)
++  set(FOLLY_HAVE_PTHREAD OFF)
++  # <time.h> always declares clock_gettime() as an inline wrapper around
++  # libwinpthread; folly/portability/Time.cpp provides that backend itself.
++  # Link libwinpthread only for the configure checks.
++  list(APPEND CMAKE_REQUIRED_LIBRARIES winpthread)
++else ()
++  set(CMAKE_THREAD_PREFER_PTHREAD ON)
++  set(THREADS_PREFER_PTHREAD_FLAG ON)
++  find_package(Threads REQUIRED)
++  set(FOLLY_HAVE_PTHREAD "${CMAKE_USE_PTHREADS_INIT}")
++  list(APPEND CMAKE_REQUIRED_LIBRARIES Threads::Threads)
++  list(APPEND FOLLY_LINK_LIBRARIES Threads::Threads)
++endif ()
+ 
+ if (MSVC)
+   include(FollyCompilerMSVC)
+@@ -224,6 +241,9 @@
+ endif ()
+ 
+ include(FollyConfigChecks)
++if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND MINGW)
++  set(FOLLY_HAVE_WEAK_SYMBOLS OFF)
++endif()
+ configure_file(
+   ${CMAKE_CURRENT_SOURCE_DIR}/cmake/folly-config.h.cmake
+   ${CMAKE_CURRENT_BINARY_DIR}/folly/folly-config.h
+@@ -1093,10 +1113,37 @@
+     Benchmark.cpp
+     TEST
+     futures_future_test
+-    WINDOWS_DISABLED
+     SOURCES
+     FutureTest.cpp
+     TEST
++    futures_semi_future_test
++    SOURCES
++    SemiFutureTest.cpp
++    TEST
++    futures_cleanup_test
++    SOURCES
++    CleanupTest.cpp
++    TEST
++    futures_conversion_operator_test
++    SOURCES
++    ConversionOperatorTest.cpp
++    TEST
++    futures_heap_timekeeper_test
++    HEADERS
++    TimekeeperTestLib.h
++    SOURCES
++    HeapTimekeeperTest.cpp
++    TEST
++    futures_thread_wheel_timekeeper_test
++    HEADERS
++    TimekeeperTestLib.h
++    SOURCES
++    ThreadWheelTimekeeperTest.cpp
++    TEST
++    futures_manual_timekeeper_test
++    SOURCES
++    ManualTimekeeperTest.cpp
++    TEST
+     futures_header_compile_test
+     SOURCES
+     HeaderCompileTest.cpp
+@@ -1152,7 +1199,6 @@
+     ThenTest.cpp
+     TEST
+     futures_timekeeper_test
+-    WINDOWS_DISABLED
+     SOURCES
+     TimekeeperTest.cpp
+     TEST
+@@ -1185,7 +1231,6 @@
+     WillEqualTest.cpp
+     TEST
+     futures_window_test
+-    WINDOWS_DISABLED
+     SOURCES
+     WindowTest.cpp
+     DIRECTORY
+--- a/cmake/FollyConfigChecks.cmake
++++ b/cmake/FollyConfigChecks.cmake
+@@ -70,7 +70,12 @@
+ string(REGEX REPLACE "-std=(c|gnu)\\+\\+.." "" CMAKE_REQUIRED_FLAGS
+                      "${CMAKE_REQUIRED_FLAGS}")
+ 
+-check_symbol_exists(pthread_atfork pthread.h FOLLY_HAVE_PTHREAD_ATFORK)
++if (FOLLY_HAVE_PTHREAD)
++  check_symbol_exists(pthread_atfork pthread.h FOLLY_HAVE_PTHREAD_ATFORK)
++else ()
++  unset(FOLLY_HAVE_PTHREAD_ATFORK CACHE)
++  unset(FOLLY_HAVE_PTHREAD_ATFORK)
++endif ()
+ 
+ list(APPEND CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+ check_symbol_exists(accept4 sys/socket.h FOLLY_HAVE_ACCEPT4)
+--- a/tool/fbcode_builder/CMake/FBBuildOptions.cmake
++++ b/tool/fbcode_builder/CMake/FBBuildOptions.cmake
+@@ -9,7 +9,7 @@
+   # is generally discouraged.
+   mark_as_advanced(USE_STATIC_DEPS_ON_UNIX)
+ 
+-  if(UNIX AND USE_STATIC_DEPS_ON_UNIX)
++  if((UNIX OR MINGW) AND USE_STATIC_DEPS_ON_UNIX)
+     SET(CMAKE_FIND_LIBRARY_SUFFIXES ".a" PARENT_SCOPE)
+   endif()
+ 
+--- a/folly/logging/example/CMakeLists.txt
++++ b/folly/logging/example/CMakeLists.txt
+@@ -13,7 +13,7 @@
+ # limitations under the License.
+ 
+ add_executable(logging_example main.cpp)
+-target_link_libraries(logging_example logging_example_lib folly)
++target_link_libraries(logging_example logging_example_lib folly ws2_32)
+ 
+ add_library(logging_example_lib lib.cpp)
+ target_link_libraries(logging_example_lib folly)

@@ -1,0 +1,72 @@
+Destroy folly singletons while threads are alive when folly is a DLL.
+
+SingletonVault registers its teardown with std::atexit(). In a DLL that is the
+DLL's own atexit table, run from DllMain(DLL_PROCESS_DETACH) after
+ExitProcess() has terminated all other threads. Destroying the global
+CPU/IO executors there waits forever for their dead threads, or signals an
+EventBase after WSACleanup() (abort with "failed to signal Windows
+notification pipe"): every program using the global executors (futures
+via(), Timekeeper, ...) hung or crashed on exit.
+
+Register with the process-wide atexit table (_crt_atexit with UCRT, msvcrt's
+atexit otherwise), which exit() runs while all threads are still alive as
+with a statically linked folly, and pin libfolly so the handler cannot
+outlive it.
+
+--- a/folly/Singleton.cpp
++++ b/folly/Singleton.cpp
+@@ -40,6 +40,7 @@
+ #include <folly/debugging/symbolizer/Symbolizer.h>
+ #include <folly/lang/SafeAssert.h>
+ #include <folly/portability/Config.h>
++#include <folly/portability/Windows.h>
+ #include <folly/system/AtFork.h>
+ // Before registrationComplete() we cannot assume that glog has been
+ // initialized, so we need to use RAW_LOG for any message that may be logged
+@@ -535,14 +536,46 @@
+   }
+ }
+ 
++#if defined(__MINGW32__)
++namespace {
++// In a DLL, std::atexit() registers with the DLL's own table, which runs from
++// DllMain(DLL_PROCESS_DETACH) after ExitProcess() has terminated every other
++// thread. Destroying singletons there hangs joining executor threads that no
++// longer exist. Register with the process-wide table instead, which exit()
++// runs while all threads are still alive (as with a statically linked folly),
++// and pin this module so that the handler cannot outlive it.
++int atexitProcessWide(void (*fn)()) {
++  HMODULE self = nullptr;
++  GetModuleHandleExW(
++      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++      reinterpret_cast<LPCWSTR>(&atexitProcessWide),
++      &self);
++  (void)self;
++#if defined(_UCRT)
++  return _crt_atexit(fn);
++#else
++  using AtExitFn = int(__cdecl*)(void (*)());
++  auto msvcrtAtExit = reinterpret_cast<AtExitFn>(reinterpret_cast<void*>(
++      GetProcAddress(GetModuleHandleW(L"msvcrt.dll"), "atexit")));
++  return msvcrtAtExit ? msvcrtAtExit(fn) : std::atexit(fn);
++#endif
++}
++} // namespace
++#endif
++
+ void SingletonVault::scheduleDestroyInstances() {
+   // Add a dependency on folly::ThreadLocal to make sure all its static
+   // singletons are initialized first.
+   threadlocal_detail::StaticMeta<void, void>::instance();
+ #if !defined(FOLLY_SINGLETON_SKIP_SCHEDULE_ATEXIT) || \
+     !FOLLY_SINGLETON_SKIP_SCHEDULE_ATEXIT
++#if defined(__MINGW32__)
++  atexitProcessWide(
++      [] { SingletonVault::singleton()->destroyInstancesFinal(); });
++#else
+   std::atexit([] { SingletonVault::singleton()->destroyInstancesFinal(); });
+ #endif
++#endif
+ }
+ 
+ void SingletonVault::destroyInstancesFinal() {
