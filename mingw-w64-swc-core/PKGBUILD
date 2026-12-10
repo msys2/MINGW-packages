@@ -1,0 +1,102 @@
+# Contributor: Raed Rizqie <raed.rizqie@gmail.com>
+
+_realname=swc
+pkgbase=mingw-w64-${_realname}-core
+pkgname="${MINGW_PACKAGE_PREFIX}-${_realname}-core"
+pkgver=1.16.30
+pkgrel=1
+pkgdesc='Super-fast TypeScript/JavaScript compiler core (mingw-w64)'
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+url='https://swc.rs/'
+msys2_repository_url='https://github.com/swc-project/swc'
+license=('spdx:Apache-2.0 AND MIT')
+depends=("${MINGW_PACKAGE_PREFIX}-nodejs")
+makedepends=(
+  "${MINGW_PACKAGE_PREFIX}-cc"
+  "${MINGW_PACKAGE_PREFIX}-rust"
+)
+source=("https://github.com/swc-project/swc/archive/refs/tags/v${pkgver}.tar.gz"
+        "package.json.in")
+sha256sums=('2172d230894423328867d04af3b2075c8b9a49e1ab5fc4f9714d19c67cf05e62'
+            '9a2f4aff9bd2c9d80fa23d395b69944d1c579992f05d6fef49f5de4c7ea71c78')
+
+prepare() {
+  export CARGO_HOME="${srcdir}/cargo-home"
+
+  npm install \
+    --cache "${srcdir}/npm-cache" \
+    --prefix "${srcdir}/npm-stage" \
+    --ignore-scripts \
+    @swc/core@${pkgver}
+
+  cd ${_realname}-${pkgver}
+  # remove nightly-only -Z flags references so stable MSYS2 rustc works
+  rm -f .cargo/config.toml
+
+  cargo fetch --locked --target "${RUST_CHOST}"
+}
+
+build() {
+  local _cpu=x64
+  local _cargo_args=()
+  if [[ ${MSYSTEM} == CLANGARM64 ]]; then
+    _cpu=arm64
+    _cargo_args+=(--no-default-features --features swc_v1)
+  fi
+  local _arch="win32-${_cpu}-gnu"
+
+  export CARGO_HOME="${srcdir}/cargo-home"
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL="z"
+  export CARGO_PROFILE_RELEASE_LTO="thin"
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_STRIP="symbols"
+  export RUSTFLAGS="${RUSTFLAGS} -C debuginfo=0"
+
+  cd ${_realname}-${pkgver}
+
+  msg2 "Building Rust binding..."
+  cargo build --release -p binding_core_node "${_cargo_args[@]}"
+
+  cp -v target/release/binding_core_node.dll \
+    packages/core/swc.${_arch}.node
+}
+
+package() {
+  local _cpu=x64
+  if [[ ${MSYSTEM} == CLANGARM64 ]]; then
+    _cpu=arm64
+  fi
+  local _arch="win32-${_cpu}-gnu"
+
+  npm install -g \
+    --cache "${srcdir}/npm-cache" \
+    --prefix "${pkgdir}${MINGW_PREFIX}" \
+    --ignore-scripts \
+    --offline \
+    --verbose \
+    @swc/core@${pkgver}
+
+  cd ${_realname}-${pkgver}
+
+  local _node_modules="${pkgdir}${MINGW_PREFIX}/lib/node_modules"
+  local _node_bin="packages/core/swc.${_arch}.node"
+
+  install -vDm755 "${_node_bin}" "${_node_modules}/@swc/core/swc.${_arch}.node"
+
+  # for NAPI-RS fallback resolution
+  install -vDm755 "${_node_bin}" "${_node_modules}/@swc/core/node_modules/@swc/core-${_arch}/swc.${_arch}.node"
+
+  # substitute msvc with gnu in scripts
+  sed -e "s|win32-${_cpu}-msvc|${_arch}|g" -i "${_node_modules}/@swc/core/binding.js"
+  sed -e "s|@swc/core-win32-${_cpu}-msvc|@swc/core-${_arch}|g" -i "${_node_modules}/@swc/core/package.json"
+  sed -e "s|\${_arch}|${_arch}|g" \
+      -e "s|\${_cpu}|${_cpu}|g" \
+      -e "s|\${pkgver}|${pkgver}|g" \
+      "${srcdir}/package.json.in" > "${_node_modules}/@swc/core/node_modules/@swc/core-${_arch}/package.json"
+
+  # remove unwanted msvc-based binding
+  rm -rf "${_node_modules}/@swc/core/node_modules/@swc/core-win32-${_cpu}-msvc"
+
+  install -Dm644 LICENSE "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}-core/LICENSE"
+}
