@@ -14,8 +14,12 @@ msys2_references=(
   'archlinux: qt6-webengine'
 )
 # Build options (see build()); an environment variable of the same name overrides them
-: "${QTWEBENGINE_CCACHE:=1}"
-: "${QTWEBENGINE_JUMBO:=20}"
+# GCC parses chromium's headers much slower than clang, so merge more per jumbo unit
+if [[ "${MINGW_PACKAGE_PREFIX}" == *clang* ]]; then
+  : "${QTWEBENGINE_JUMBO:=20}"
+else
+  : "${QTWEBENGINE_JUMBO:=50}"
+fi
 license=('spdx:BSD-3-Clause AND GFDL-1.3-no-invariants-only AND GPL-2.0-only AND GPL-3.0-only AND LGPL-3.0-only' 'custom')
 depends=("${MINGW_PACKAGE_PREFIX}-cc-libs"
          #"${MINGW_PACKAGE_PREFIX}-ffmpeg"
@@ -58,10 +62,8 @@ makedepends=("${MINGW_PACKAGE_PREFIX}-cc"
              "${MINGW_PACKAGE_PREFIX}-qt6-webchannel"
              "bison"
              "flex"
+             "gperf"
              "rsync")
-if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
-  makedepends+=("${MINGW_PACKAGE_PREFIX}-ccache")
-fi
 _pkgfn="${_realname/6-/}-everywhere-src-${pkgver}"
 source=(https://download.qt.io/official_releases/qtwebengine/${pkgver%.*}/${pkgver}/src/${_pkgfn}.tar.xz
         0001-cmake-configure-fixes.patch
@@ -106,6 +108,7 @@ source=(https://download.qt.io/official_releases/qtwebengine/${pkgver%.*}/${pkgv
         0034-chromium-mingw-tls-callbacks.patch
         0035-chromium-libcxx-unique-ptr-deref-projection.patch
         0036-qwebengineframe-gcc-dllimport-inline.patch
+        0037-chromium-jumbo-gcc-exclusions.patch
         .strip-debug-non-patched.py
         async.h
         ftm.h
@@ -168,6 +171,7 @@ sha256sums=('82352854a1d01dfe6abeefaf023554e4722c1d7df48ba3ce0078f6c0a9c7e1a3'
             '2800d8dc37f4523afa30cf1f7f8bc14d0b427f74188348617079bc690ca7d104'
             'fcc95cca7b09bfcc37a7db7be79fa1f86d4681093e49af960bd1165a0c91a400'
             'c8cd0db5b18d4c2e9cbe55f274ad0c57d71a5ac8dcc0827d757eeba8b31d94fb'
+            '35333c2a5fa1c05646a8fd75319fac2b1c9fa08a6e408fb11f1f5db4a9377bf2'
             '5bb811b7dd21a43b7742c04b8ad2822440ae4bc31273276bbe27459b991e4b95'
             'be9abc7f97d2e7c183f33f26577787ca414081aa004050ae518fd36603053319'
             'afd8bf299b0502b40367fb664bfaf405e6b395bc1fe884c8611059936c645391'
@@ -284,50 +288,24 @@ prepare() {
   apply_patch_with_msg \
     0036-qwebengineframe-gcc-dllimport-inline.patch
 
+  apply_patch_with_msg \
+    0037-chromium-jumbo-gcc-exclusions.patch
+
   rm -rf ../../${_pkgfn}.tar.xz
 
 }
 
 build() {
-  # NOTE: --compress-debug-sections=zlib is ELF-only; GAS and the linker
-  # both reject it on PE/COFF targets, so we don't pass any compress flag.
-  # Force GNU binutils objcopy: llvm-objcopy chokes on Qt6WebEngineCore.dll
-  # with "invalid SymbolTableIndex" during the --only-keep-debug step that
-  # QtSeparateDebugInfo.cmake runs after the link. GNU objcopy from
-  # mingw-w64 binutils handles the same DLL fine.
   # Build-time knobs (defaults set at the top of this file, mainly for CI):
-  #   QTWEBENGINE_CCACHE=1   compile through ccache. QtWebEngine forwards
-  #                          CMAKE_CXX_COMPILER_LAUNCHER to GN as cc_wrapper,
-  #                          so the chromium objects are cached too. Precompiled
-  #                          headers are turned off unless QTWEBENGINE_PCH=1,
-  #                          because clang PCHs defeat ccache by default.
-  #                          CCACHE_DIR/CCACHE_MAXSIZE etc. are honoured.
+  # Build-time knobs (defaults set at the top of this file, mainly for CI):
   #   QTWEBENGINE_JUMBO=N    jumbo merge limit (Qt default 8; >8 also merges
   #                          content/browser). 0 disables jumbo builds.
   #   NINJAFLAGS=-jN         passed to the chromium ninja (Qt reads it).
+  #                          Defaults to one job per CPU: big jumbo units need
+  #                          several GB each, ninja's default (CPUs+2) can
+  #                          exhaust a 16 GB CI runner.
+  export NINJAFLAGS="${NINJAFLAGS:--j$(nproc)}"
   local -a _extra_cmake=()
-  if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
-    export NINJAFLAGS="${NINJAFLAGS:--j4}"
-    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-6G}"
-    # Call ${MINGW_PREFIX}/bin/ccache by path: makepkg defines a shell function
-    # named "ccache" that wants /usr/bin/ccache and exits makepkg without it.
-    local _ccache_bin="${MINGW_PREFIX}/bin/ccache.exe" _ccache
-    [[ -x "${_ccache_bin}" ]] || {
-      error "QTWEBENGINE_CCACHE=1 but ${_ccache_bin} was not found"; return 1; }
-    _ccache="$(cygpath -m "${_ccache_bin}")"
-    # Hash paths relative to $srcdir so hits survive a different checkout dir.
-    export CCACHE_BASEDIR="${CCACHE_BASEDIR:-$(cygpath -m "${srcdir}")}"
-    export CCACHE_COMPRESS="${CCACHE_COMPRESS:-1}"
-    export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-time_macros,include_file_mtime,include_file_ctime}"
-    _extra_cmake+=(
-      -DCMAKE_C_COMPILER_LAUNCHER="${_ccache}"
-      -DCMAKE_CXX_COMPILER_LAUNCHER="${_ccache}"
-    )
-    if [[ "${QTWEBENGINE_PCH:-0}" != 1 ]]; then
-      _extra_cmake+=(-DFEATURE_webengine_precompiled_headers=OFF)
-    fi
-    "${_ccache_bin}" -z >/dev/null 2>&1 || true
-  fi
   if [[ -n "${QTWEBENGINE_JUMBO:-}" ]]; then
     if [[ "${QTWEBENGINE_JUMBO}" == 0 ]]; then
       _extra_cmake+=(-DFEATURE_webengine_jumbo_build=OFF)
@@ -362,10 +340,6 @@ build() {
     -B build-${MSYSTEM}
 
   cmake --build build-${MSYSTEM}
-
-  if [[ "${QTWEBENGINE_CCACHE:-0}" == 1 ]]; then
-    "${MINGW_PREFIX}/bin/ccache.exe" -s || true
-  fi
 }
 
 package_qt6-webengine() {
