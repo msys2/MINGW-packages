@@ -12,8 +12,6 @@ DIR="$( cd "$( dirname "$0" )" && pwd )"
 mkdir artifacts
 git remote add upstream 'https://github.com/MSYS2/MINGW-packages'
 git fetch --quiet upstream
-# reduce time required to install packages by disabling pacman's disk space checking
-sed -i 's/^CheckSpace/#CheckSpace/g' /etc/pacman.conf
 
 pacman --noconfirm -Fy
 
@@ -88,7 +86,7 @@ for package in "${packages[@]}"; do
     cd "${package}"
     readarray -d $'\0' -t mingw_arch < <(\
         set +eo pipefail
-        mingw_arch=("mingw32" "mingw64" "ucrt64" "clang64")
+        mingw_arch=()
         . PKGBUILD
         [[ "${#mingw_arch[@]}" -gt 0 ]] && printf "%s\0" "${mingw_arch[@]}"
     )
@@ -135,7 +133,7 @@ for package in "${packages[@]}"; do
     execute 'Fetch keys' "$DIR/fetch-validpgpkeys.sh"
     rm -rf B && cp -r "${package}" B && cd B
     message 'Building binary'
-    makepkg-mingw --noconfirm --noprogressbar --nocheck --syncdeps --rmdeps --cleanbuild || failure 'Building binary failed'
+    makepkg --noconfirm --noprogressbar --nocheck --syncdeps --rmdeps --cleanbuild || failure 'Building binary failed'
     cd - > /dev/null
     repo-add "$PWD/artifacts/ci.db.tar.gz" "$PWD/B"/*.pkg.tar.*
     pacman -Sy
