@@ -2,11 +2,16 @@
 QEMU for MSYS2/Windows
 ======================
 
-Path processing
------
+The information here and the other msys2.* files is validated on Windows x64
+using UCRT64.
+Most information, tests and examples should work in a similar way for
+Windows Arm using CLANGARM64, but this was never tested.
 
-QEMU - if installed to MINGW64 subsystem for example - can be run using the
-MINGW64 shell natively. Because of the shell's automatic path conversion to
+Path processing
+---------------
+
+QEMU - if installed to UCRT64 subsystem for example - can be run using the
+UCRT64 shell natively. Because of the shell's automatic path conversion to
 Windows paths the usage is transparent. QEMU itself doesn't understand
 MSYS2-paths. This is the reason why the following command is valid:
 
@@ -18,25 +23,30 @@ QEMU is native Windows software, but relies on its subsystem's libraries. QEMU
 can also be run by an alternative CLI. Cygwin was successfully tested:
 
 ```
-$ export PATH="/cygdrive/<MSYS2_INST_DIR>/mingw64/bin:$PATH"
+$ export PATH="/cygdrive/<MSYS2_INST_DIR>/ucrt64/bin:$PATH"
 $ qemu-img create -f qcow2 $(cygpath -w -m /tmp/test.qcow2) 1G
 ```
 
 Hardware acceleration
 ---------------------
-
 Enable WHPX (Windows Hypervisor Platform).
+PS> dism /Online /Enable-Feature /All /FeatureName:HypervisorPlatform
+
 See https://learn.microsoft.com/en-us/dotnet/maui/android/emulator/hardware-acceleration?view=net-maui-10.0#enable-hyper-v-acceleration-in-windows
 
+Usage in QEMU depends on the host platform. For Windows x64:
+```
+$ qemu-system-x86_64 -accel whpx
+```
 
 Tests and examples
 ------------------
 
 msys2.examples.tests.sh contains several demo use and test cases which can be
-executed easily in MINGW64 shell:
+executed easily in UCRT64 shell:
 
 ```
-$ /mingw64/share/doc/qemu/msys2.examples.tests.sh
+$ /ucrt64/share/doc/qemu/msys2.examples.tests.sh
 ```
 
 Most demo use cases are VMs taken from QEMU Advent Calendar
@@ -50,12 +60,12 @@ All demo use cases can be used to perform a regression test on MSYS2, too:
 The script supports comparing two specified versions of qemu by executing the
 use cases with both versions consecutively
 
-Hints
------
+Suppressing path conversion
+---------------------------
 
 * Starting Linux kernel images via QEMU command line
 
-  Absolute paths are converted to windows paths in MINGW64 shell automatically
+  Absolute paths are converted to windows paths in UCRT64 shell automatically
   and therefore get invalid occasionally, which can be mitigated:
 
     ```
@@ -67,18 +77,50 @@ Hints
   Make sure you do not use any further (absolute) paths in the command, which
   need to be converted
 
-* To use UEFI firmware, either use the delivered files with "-drive if=pflash"
-    ```
-    $ cp /mingw64/share/qemu/edk2-i386-vars.fd ./ # will be modified
-    $ qemu-system-x86_64 -accel whpx \
-        -drive file=/mingw64/share/qemu/edk2-x86_64-code.fd,if=pflash,format=raw \
-        -drive file=edk2-i386-vars.fd,if=pflash,format=raw
-    ```
-  or concatenate it and use it with "-bios"
+UEFI usage
+----------
 
+* To use UEFI firmware use the delivered edk2 code and vars files
     ```
-    $ cat /mingw64/share/qemu/edk2-i386-vars.fd \
-        /mingw64/share/qemu/edk2-x86_64-code.fd > edk2-x86_64.fd
-    $ qemu-system-x86_64 -accel whpx -bios edk2-x86_64.fd
+    $ cp /ucrt64/share/qemu/edk2-i386-vars.fd ./vars-x64.fd   # will be modified
+    $ qemu-system-x86_64 \
+        -drive file=/ucrt64/share/qemu/edk2-x86_64-code.fd,if=pflash,format=raw \
+        -drive file=vars-x64.fd,if=pflash,format=raw
+    ```
+  or, starting with QEMU 10.0.0, only use the delivered edk2 code file
+    ```
+    $ qemu-system-x86_64 \
+        -drive file=/ucrt64/share/qemu/edk2-x86_64-code.fd,if=pflash,format=raw \
+        -device uefi-vars-x64
     ```
 
+Virtual networking
+------------------
+for connecting Host and VMs with each other and internet access via NAT
+
+Install OpenVPN for Tap-Devices
+PS> winget install -e --id OpenVPNTechnologies.OpenVPN
+
+Enable WSL (Windows Subsystem for Linux) for NetNat-Module
+PS> dism /Online /Enable-Feature /All /FeatureName:Microsoft-Windows-Subsystem-Linux
+
+Create Tap-Devices with unique name for each VM (older OpenVPN may not recognise --hwid)
+PS> & "C:\Program Files\OpenVPN\bin\tapctl.exe" create --name qemuTap_X --hwid tap0901
+
+Configure Network
+* open Network connections
+* select all qemuTap_X devices and choose "Add to bridge" from context menu (creates network bridge)
+* assign IP 192.168.55.1 to network bridge (IPv4->Properties)
+
+Allow NAT
+PS> New-NetNat -Name "NAT4QemuNet" -InternalIPInterfaceAddressPrefix 192.168.55.0/24
+
+Configure VMs
+* Start VMs with Tap-Device (using network interface e1000 or an alternative)
+	-netdev tap,ifname=qemuTap_X,id=tap0 -device e1000,netdev=tap0
+* In VMs configure network,
+	assign unique IPs using range from 192.168.55.2 to 192.168.55.254 and
+	add DNS-Server (e.g. 8.8.8.8)
+
+To provide certain services to the VMs, you need to open the firewall, e.g. SSH-Port
+PS> netsh advfirewall firewall add rule dir=in action=allow name=SSH4QemuNet profile=any localip=192.168.55.1 remoteip=192.168.55.0/24 localport=22 protocol=tcp

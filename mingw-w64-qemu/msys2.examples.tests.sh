@@ -119,6 +119,15 @@ function qWhich {
 	return 1
 }
 
+function qunzip {
+	if which bsdunzip > /dev/null
+	then
+		bsdunzip "${@}"
+	else
+		unzip "${@}"
+	fi
+}
+
 function showMsys2ArgConvEnv {
 	[ -n "$MSYSTEM" ] && [ -n "$MSYS2_ARG_CONV_EXCL" ]
 }
@@ -270,16 +279,28 @@ function cygwinXlaunch {
 	fi
 }
 
-function executeVncForBackgroundQemu {
+function waitForQemu {
 	sleep 2
+	for I in {1..10}
+	do
+		! [[ -f "$PIDFILE" ]] || continue
+		sleep 2
+	done
+	sleep 1
+}
+
+function executeVncForBackgroundQemu {
+	local DISPLAY=${1:-05}
+	waitForQemu
 	echo
-	toolexec gvncviewer localhost:5 2> /dev/null
+	toolexec gvncviewer localhost:$DISPLAY 2> /dev/null
 	sleep 1
 	killBackgroundQemu
 }
 
 function executeSpicyForBackgroundQemu {
-	sleep 2
+	local PORT=${1:-5905}
+	waitForQemu
 	echo
 	if [ "$BLOCK" == "DVD" ]
 	then
@@ -296,7 +317,7 @@ function executeSpicyForBackgroundQemu {
 	echo "            Escape from spice display by pressing F10 or Shift-L F12"
 	echo "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
 	echo
-	toolexec spicy -h localhost -p 5905 2> /dev/null
+	toolexec spicy -h localhost -p $PORT 2> /dev/null
 	sleep 1
 	killBackgroundQemu
 }
@@ -463,6 +484,14 @@ function accel {
 	fi
 }
 
+function vmportoff {
+	if qemuMinVersion 10 2 90 && [[ "$ACCEL" == "whpx" ]]
+	then
+		local WINVERSION=$(windowsVersion)
+		(( WINVERSION >= 20000 )) || echo "-M vmport=off"
+	fi
+}
+
 # Intended to determine absolute path for QEMU-provided firmware files only
 function firmware {
 	local FW_NAME="$1"
@@ -499,7 +528,7 @@ function firmwareAvailable {
 		if [ ! -f "$(firmware $FW)" ]
 		then
 			echo2 "Firmware not available: '$(firmware $FW)'"
-			false
+			return 1
 		fi
 	done
 }
@@ -547,6 +576,39 @@ function audioq35 {
 	audio "$DEVICE" "$DRIVER" "ich9-intel-hda"
 }
 
+function uefiForCode {
+	local VMDIR="$1" TYPE="$2"
+	FW="" FW_CODE=""
+	if firmwareAvailable OVMF.fd
+	then
+		FW_DIST="$(firmware OVMF.fd)"
+		if [[ "$TYPE" == "pflash" ]]
+		then
+			FW_CODE="$VMDIR/OVMF-code.fd"
+			echo2 "Extract CODE-Firmware from '$FW_DIST' to VM dir:"
+			echo2 "dd bs=8192 'if=$FW_DIST' 'of=$FW_CODE' skip=66 count=446"
+			dd bs=8192 "if=$FW_DIST" "of=$FW_CODE" skip=66 count=446
+		else
+			FW="$FW_DIST"
+		fi
+	elif firmwareAvailable edk2-x86_64-code.fd
+	then
+		FW_CODE="$(firmware edk2-x86_64-code.fd)"
+		if [[ "$TYPE" == "bios" ]]
+		then
+			FW="$VMDIR/OVMF.fd"
+			echo2 "Concatenate /dev/zero and '$FW_CODE' to '$FW'"
+			echo2 "dd bs=8192 if='/dev/zero' of='$FW' count=66"
+			dd bs=8192 if="/dev/zero" of="$FW" count=66
+			echo2 "cat '$FW_CODE' >> '$FW'"
+			cat "$FW_CODE" >> "$FW"
+		fi
+	else
+		return 1
+	fi
+	echo2
+}
+
 function uefiForPflashParams {
 	local VMDIR="$1" FW_DIST="" FW_VARS_DIST=""
 	FW_VARS="" FW_CODE=""
@@ -554,7 +616,7 @@ function uefiForPflashParams {
 	then
 		FW_DIST="$(firmware OVMF.fd)"
 		FW_VARS="$VMDIR/OVMF-vars.fd" FW_CODE="$VMDIR/OVMF-code.fd"
-		echo2 "Extract VARS- and CODE-Firmware from '$FW' to VM dir:"
+		echo2 "Extract VARS- and CODE-Firmware from '$FW_DIST' to VM dir:"
 		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-vars.fd' count=66"
 		dd bs=8192 if="$FW_DIST" of="$VMDIR/OVMF-vars.fd" count=66
 		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-code.fd' skip=66 count=446"
@@ -599,7 +661,17 @@ function qemuLiveDesktopUEFIPflashBlockDevices {
 	local VMDIR="$1"
 	download $LIVE_IMAGE_URL
 	testImageInDir "$VMDIR"
-	if uefiForPflashParams "$VMDIR"
+	if qemuMinVersion 11 1 90 && uefiForCode "$VMDIR" "pflash"
+	then
+		BLOCKDEVS=(
+			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
+			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
+			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
+			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
+		)
+	elif uefiForPflashParams "$VMDIR"
 	then
 		BLOCKDEVS=(
 			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
@@ -618,7 +690,17 @@ function qemuLiveDesktopUEFIBiosBlockDevices {
 	local VMDIR="$1"
 	download $LIVE_IMAGE_URL
 	testImageInDir "$VMDIR"
-	if uefiForBiosParam "$VMDIR"
+	if qemuMinVersion 11 1 90 && uefiForCode "$VMDIR" "bios"
+	then
+		BLOCKDEVS=(
+			-bios "$FW"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
+			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
+			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
+			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
+		)
+	elif uefiForBiosParam "$VMDIR"
 	then
 		BLOCKDEVS=(
 			-bios "$FW"
@@ -649,7 +731,7 @@ function qemuLiveDesktopGTKBase {
 }
 
 function qemuLiveDesktopSDLBase {
-	execute qemu-system-x86_64 -M q35,vmport=off $(accel) -m 1536 -usb -device usb-tablet \
+	execute qemu-system-x86_64 -M q35 $(accel) $(vmportoff) -m 1536 -usb -device usb-tablet \
 		-display sdl${DISPLAY_OPTS} $(audioq35 hda-duplex) -boot menu=on \
 		"$@" "${BLOCKDEVS[@]}"
 }
@@ -1816,7 +1898,7 @@ function qemu2016day06 {
 	cat menuet32/readme.txt
 	(
 		cd menuet32
-		bsdunzip -o -q ../M32-086.ZIP
+		qunzip -o -q ../M32-086.ZIP
 		execute $(accelQemuSystemI386) $(accel) $(audio AC97) -m 512 -drive file=M32-086.IMG,format=raw,if=floppy
 	)
 	removeDir menuet32
@@ -1830,13 +1912,18 @@ function qemu2016day07 {
 	removeDir sorry-ass
 }
 
-function qemu2016day08 {
-	download https://www.qemu-advent-calendar.org/2016/download/day08.tar.xz
+function qemu2016day08Exec {
 	# to demo resume of pminvaders, don't overwrite existing
 	local EXISTS=""
 	[ -d pminvaders ] && EXISTS=1
-	[ -z "$EXISTS" ] && tar -xf day08.tar.xz
-	cat pminvaders/description
+	if [ -z "$EXISTS" ]
+	then
+		tar -xf day08.tar.xz
+		cat pminvaders/description
+		echo ; echo "Trying to start initial..."
+	else
+		echo ; echo "Trying to start resumed..."
+	fi
 	export MSYS2_ARG_CONV_EXCL='*'
 	local DISK_IMG="pminvaders/main.raw"
 	local DISK_SIZE=$(stat -c "%s" "$DISK_IMG")
@@ -1851,7 +1938,17 @@ function qemu2016day08 {
 		-device nvdimm,id=nv2,memdev=mem2 \
 		-kernel pminvaders/vmlinuz-4.8.7 -append "root=/dev/pmem0p1 ro console=ttyS0,115200"
 	unset MSYS2_ARG_CONV_EXCL
+}
+
+function qemu2016day08 {
+	download https://www.qemu-advent-calendar.org/2016/download/day08.tar.xz
+	_R="$REMOVEEXECDIR"
+        REMOVEEXECDIR="true"
 	removeDir pminvaders
+	qemu2016day08Exec
+	qemu2016day08Exec
+	removeDir pminvaders
+	REMOVEEXECDIR="$_R"
 }
 
 function qemu2016day09 {
@@ -2181,7 +2278,7 @@ function qemu2014day08 {
 	cat qemu-xmas-uefi-zork/README
 	(
 		cd qemu-xmas-uefi-zork
-		bsdunzip -o -q ../zork1.zip
+		qunzip -o -q ../zork1.zip
 		mkdir -p zork.img/EFI/BOOT
 		mv BOOTX64.EFI zork.img/EFI/BOOT/
 		mv -f startup.nsh Frotz.efi DATA/ZORK1.DAT zork.img/
