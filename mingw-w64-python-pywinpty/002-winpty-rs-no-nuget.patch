@@ -1,0 +1,421 @@
+diff --git a/build.rs b/build.rs
+index 8ce1663..40fa1dd 100644
+--- a/build.rs
++++ b/build.rs
+@@ -1,4 +1,3 @@
+-use glob::glob;
+ use std::env;
+ use std::env::consts::ARCH;
+ use std::path::{Path, PathBuf};
+@@ -157,56 +156,6 @@ fn command_output(cmd: &mut Command) -> String {
+         .to_string()
+ }
+ 
+-/// Version of the `Microsoft.Windows.Console.ConPTY` NuGet package to build
+-/// against.
+-///
+-/// This is pinned deliberately. It used to be unpinned, which meant every
+-/// build took whatever Microsoft had most recently published, so an upstream
+-/// release could break every build of this crate with no signal until
+-/// someone's tests hung - and the published crate carries no record of which
+-/// ConPTY it was validated against, so already-released versions changed
+-/// behaviour underneath their users too.
+-///
+-/// That is not hypothetical: 1.24.260512001 -> 1.25.260930003 changed when a
+-/// ConPTY client is released, which deadlocked teardown (see
+-/// `wait_for_exit_bounded` in `src/pty/base.rs`).
+-///
+-/// Bumping this is a deliberate change: run the full suite, including the
+-/// doc-tests, under `scripts/run-ci-local.ps1` before raising it.
+-///
+-/// Override with the `WINPTY_RS_CONPTY_VERSION` environment variable. Set it
+-/// to `latest` to resolve whatever NuGet currently serves - that is what the
+-/// scheduled canary workflow does, so an upstream ConPTY change shows up as a
+-/// failing canary rather than as a mystery hang weeks later. Dependabot
+-/// cannot do this for us: it only understands NuGet through project
+-/// manifests, not a version string in a Rust build script.
+-const CONPTY_NUGET_VERSION: &str = "1.25.260930003";
+-
+-/// Environment variable that overrides [`CONPTY_NUGET_VERSION`].
+-const CONPTY_VERSION_ENV: &str = "WINPTY_RS_CONPTY_VERSION";
+-
+-/// Resolve the ConPTY NuGet version to build against.
+-///
+-/// Returns `None` when the caller asked for `latest`, meaning no `-Version`
+-/// argument should be passed and NuGet picks the newest release.
+-fn conpty_nuget_version() -> Option<String> {
+-    println!("cargo:rerun-if-env-changed={CONPTY_VERSION_ENV}");
+-    match env::var(CONPTY_VERSION_ENV) {
+-        Ok(v) if v.eq_ignore_ascii_case("latest") => {
+-            println!("ConPTY version: latest (unpinned, requested via {CONPTY_VERSION_ENV})");
+-            None
+-        }
+-        Ok(v) if !v.trim().is_empty() => {
+-            println!("ConPTY version: {v} (from {CONPTY_VERSION_ENV})");
+-            Some(v)
+-        }
+-        _ => {
+-            println!("ConPTY version: {CONPTY_NUGET_VERSION} (pinned)");
+-            Some(CONPTY_NUGET_VERSION.to_owned())
+-        }
+-    }
+-}
+-
+ fn get_output_path() -> PathBuf {
+     //<root or manifest path>/target/<profile>/
+     let manifest_dir_string = env::var("CARGO_MANIFEST_DIR").unwrap();
+@@ -295,7 +244,7 @@ fn winpty_lib_search_dirs(winpty_bin: &Path, winpty_root: &Path) -> Vec<PathBuf>
+ /// needs before claiming winpty is available.
+ fn find_winpty_import_lib(dirs: &[PathBuf]) -> Option<PathBuf> {
+     dirs.iter()
+-        .find(|dir| dir.join("winpty.lib").is_file())
++        .find(|dir| dir.join("winpty.lib").is_file() || dir.join("libwinpty.dll.a").is_file())
+         .cloned()
+ }
+ 
+@@ -394,108 +343,10 @@ fn main() {
+         // println!("ConPTY binaries found locally: {}", conpty_locally_enabled);
+ 
+         if conpty_enabled == "1" {
+-            // Check if local ConPTY binaries are available
+-
+-            use std::fs;
+-            let current_path = env::current_dir().unwrap();
+-            // let lib_path = current_path.join("lib");
+-            let lib_path = get_output_path();
+-            if !fs::exists(&lib_path).unwrap() {
+-                fs::create_dir_all(&lib_path).unwrap();
+-            }
+-
+-
+-            let mut binaries_found = true;
+-            for bin_name in ["conpty.lib", "conpty.dll", "OpenConsole.exe"] {
+-                let bin_path = lib_path.join(bin_name);
+-                binaries_found = binaries_found && bin_path.exists();
+-            }
+-
+-            let mut nuget;
+-
+-            if !binaries_found {
+-                nuget = Command::new("nuget.exe");
+-                let nuget_found = command_ok(nuget.arg("help"));
+-
+-                if !nuget_found {
+-                    panic!("NuGet is required to build winpty-rs");
+-                }
+-
+-                let mut nuget_install = Command::new("nuget.exe");
+-                nuget_install
+-                    .current_dir(current_path.to_str().unwrap())
+-                    .arg("install")
+-                    .arg("Microsoft.Windows.Console.ConPTY");
+-                // Omitted entirely for `latest`, so NuGet resolves the
+-                // newest release (the canary workflow's case).
+-                if let Some(version) = conpty_nuget_version() {
+-                    nuget_install.arg("-Version").arg(version);
+-                }
+-
+-                if command_ok(&mut nuget_install) {
+-                    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+-                    let manifest_path = PathBuf::from(Path::new(&manifest_dir));
+-                    for path in glob(
+-                        manifest_path
+-                            .join("Microsoft.Windows.Console.ConPTY*")
+-                            .to_str()
+-                            .unwrap(),
+-                    )
+-                    .unwrap()
+-                    {
+-                        match path {
+-                            Ok(folder) => {
+-                                use std::fs;
+-
+-                                println!("{:?}", folder);
+-                                println!("{:?}", get_output_path());
+-                                let openconsole = folder
+-                                    .join("build")
+-                                    .join("native")
+-                                    .join("runtimes")
+-                                    .join(simplified_arch)
+-                                    .join("OpenConsole.exe");
+-
+-                                let binaries_path = folder
+-                                    .join("runtimes")
+-                                    .join(format!("win-{}", simplified_arch));
+-                                let dll_path = binaries_path.join("native").join("conpty.dll");
+-                                let lib_orig =
+-                                    binaries_path.join("lib").join("uap10.0").join("conpty.lib");
+-
+-                                let openconsole_dst = get_output_path().join("OpenConsole.exe");
+-                                let dll_dst = get_output_path().join("conpty.dll");
+-                                let lib_dst = get_output_path().join("conpty.lib");
+-
+-                                fs::copy(openconsole, openconsole_dst).unwrap();
+-                                fs::copy(dll_path, dll_dst).unwrap();
+-                                fs::copy(lib_orig, lib_dst).unwrap();
+-                                binaries_found = true;
+-
+-                                fs::remove_dir_all(folder).unwrap();
+-                            }
+-                            Err(err) => panic!("{:?}", err),
+-                        }
+-                    }
+-                }
+-            }
+-
+-            // let conpty_enabled;
+-            if binaries_found {
+-                println!("cargo:rustc-cfg=feature=\"conpty\"");
+-                println!("cargo:rustc-cfg=feature=\"conpty_local\"");
+-
+-                println!(
+-                    "cargo:rustc-link-search=native={}",
+-                    lib_path.to_str().unwrap()
+-                );
+-                println!(
+-                    "cargo:rustc-link-search=native={}",
+-                    lib_path.to_str().unwrap()
+-                );
+-
+-                println!("cargo:rustc-link-lib=dylib=conpty");
+-            }
++            println!("cargo:rustc-cfg=feature=\"conpty\"");
++            println!("cargo:rustc-cfg=feature=\"conpty_local\"");
++            println!("cargo:rustc-link-lib=dylib=kernel32");
++            println!("cargo:rustc-link-lib=dylib=ntdll");
+         }
+ 
+         // Check if winpty is installed.
+diff --git a/src/pty/conpty/bindings.rs b/src/pty/conpty/bindings.rs
+index 1afba60..6ecfd8c
+--- a/src/pty/conpty/bindings.rs
++++ b/src/pty/conpty/bindings.rs
+@@ -1,10 +1,20 @@
++#![allow(non_snake_case)]
+ use std::ffi::c_void;
+ /// ConPTY bindings
+ use std::os::windows::raw::HANDLE;
+-use windows::Win32::System::Console::COORD;
++use windows::Win32::System::Console::{COORD, HPCON};
+ 
+ 
+-extern "C" {
++pub mod conpty_shims {
++    use super::*;
++    use windows::core::{BOOL, HRESULT};
++    use windows::Win32::Foundation::{E_NOTIMPL, E_POINTER, S_OK};
++    use windows::Win32::System::Console::{
++        CreatePseudoConsole,
++        ResizePseudoConsole,
++        ClosePseudoConsole
++    };
++
+     /// Creates a "Pseudo-console" (conpty) with dimensions (in characters)
+     /// provided by the `size` parameter. The caller should provide two handles:
+     ///
+@@ -33,16 +43,42 @@ extern "C" {
+     ///   reply to this message, the conpty will not process any input until it
+     ///   does. Most *nix terminals and the Windows Console (after Windows 10
+     ///   Anniversary Update) will be able to handle such a message.
+-    pub fn ConptyCreatePseudoConsole(
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyCreatePseudoConsole(
+         size: COORD,
+         hInput: HANDLE,
+         hOutput: HANDLE,
+         dwFlags: u32,
+-        hPC: *mut c_void,
+-    ) -> i32;
++        phPC: *mut c_void,
++    ) -> HRESULT {
++        if phPC.is_null() {
++            return E_POINTER;
++        }
++        match CreatePseudoConsole(
++            size,
++            windows::Win32::Foundation::HANDLE(hInput),
++            windows::Win32::Foundation::HANDLE(hOutput),
++            dwFlags,
++        ) {
++            Ok(hPC) => {
++                *(phPC as *mut HPCON) = hPC;
++                S_OK
++            }
++            Err(err) => err.code(),
++        }
++    }
+ 
+     /// Resizes the given conpty to the specified size, in characters.
+-    pub fn ConptyResizePseudoConsole(hPC: *mut c_void, size: COORD) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyResizePseudoConsole(
++        hPC: *mut c_void,
++        size: COORD,
++    ) -> HRESULT {
++        match ResizePseudoConsole(HPCON(hPC as isize), size) {
++            Ok(()) => S_OK,
++            Err(err) => err.code(),
++        }
++    }
+ 
+     /// - Clear the contents of the conpty buffer, leaving the cursor row at the top
+     ///   of the viewport.
+@@ -50,13 +86,22 @@ extern "C" {
+     ///   a terminal to clear the contents of the ConPTY buffer, which is important
+     ///   if the user would like to be able to clear the terminal-side buffer.
+     #[allow(dead_code)]
+-    pub fn ConptyClearPseudoConsole(hPC: *mut c_void) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyClearPseudoConsole(_hPC: *mut c_void) -> HRESULT {
++        E_NOTIMPL
++    }
+ 
+     /// - Tell the ConPTY about the state of the hosting window. This should be used
+     ///   to keep ConPTY's internal HWND state in sync with the state of whatever the
+     ///   hosting window is.
+     /// - For more information, refer to GH#12515.
+-    pub fn ConptyShowHidePseudoConsole(hPC: *mut c_void, show: bool) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyShowHidePseudoConsole(
++        _hPC: *mut c_void,
++        _show: BOOL,
++    ) -> HRESULT {
++        S_OK
++    }
+ 
+     /// - Sends a message to the pseudoconsole informing it that it should use the
+     ///   given window handle as the owner for the conpty's pseudo window. This
+@@ -64,14 +109,23 @@ extern "C" {
+     ///   by the actual hosting terminal's HWND.
+     /// - Used to support GH#2988
+     #[allow(dead_code)]
+-    pub fn ConptyReparentPseudoConsole(hPC: *mut c_void, newParent: *mut c_void) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyReparentPseudoConsole(
++        _hPC: *mut c_void,
++        _newParent: *mut c_void,
++    ) -> HRESULT {
++        S_OK
++    }
+ 
+     /// The \Reference handle ensures that conhost keeps running by keeping the ConDrv server pipe open.
+     /// After you've finished setting up your PTY via PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, this method may be called
+     /// to release that handle, allowing conhost to shut down automatically once the last client has disconnected.
+     /// You'll know when this happens, because a ReadFile() on the output pipe will return ERROR_BROKEN_PIPE.
+     #[allow(dead_code)]
+-    pub fn ConptyReleasePseudoConsole(hPC: *mut c_void) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyReleasePseudoConsole(_hPC: *mut c_void) -> HRESULT {
++        S_OK
++    }
+ 
+     /// Closes the conpty and all associated state.
+     /// Client applications attached to the conpty will also behave as though the
+@@ -79,15 +133,24 @@ extern "C" {
+     /// This can fail if the conhost hosting the pseudoconsole failed to be
+     ///      terminated, or if the pseudoconsole was already terminated.
+     /// Waits for conhost/OpenConsole to exit first.
+-    pub fn ConptyClosePseudoConsole(hPC: *mut c_void) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyClosePseudoConsole(hPC: *mut c_void) -> HRESULT {
++        ClosePseudoConsole(HPCON(hPC as isize));
++        S_OK
++    }
+ 
+     // Packs loose handle information for an inbound ConPTY
+     //  session into the same HPCON as a created session.
+     #[allow(dead_code)]
+-    pub fn ConptyPackPseudoConsole(
+-        hServerProcess: HANDLE,
+-        hRef: HANDLE,
+-        hSignal: HANDLE,
+-        phPC: *mut c_void,
+-    ) -> i32;
++    #[no_mangle]
++    pub unsafe extern "C" fn ConptyPackPseudoConsole(
++        _hServerProcess: HANDLE,
++        _hRef: HANDLE,
++        _hSignal: HANDLE,
++        _phPC: *mut c_void,
++    ) -> HRESULT {
++        E_NOTIMPL
++    }
+ }
++
++pub use conpty_shims::*;
+diff --git a/src/pty/conpty/calls.rs b/src/pty/conpty/calls.rs
+index 1714bf8..d7c763d 100644
+--- a/src/pty/conpty/calls.rs
++++ b/src/pty/conpty/calls.rs
+@@ -2,7 +2,7 @@
+ // mod bindings;
+ #![allow(non_snake_case)]
+ 
+-use windows::core::{Error, Result, HRESULT};
++use windows::core::{Error, Result};
+ use windows::Win32::Foundation::HANDLE;
+ use windows::Win32::System::Console::{COORD, HPCON};
+ 
+@@ -35,9 +35,8 @@ pub unsafe fn CreatePseudoConsole(
+         console_handle_uninit.as_mut_ptr() as *mut c_void,
+     );
+ 
+-    let result = HRESULT::from_nt(result_code);
+-    if result.is_err() {
+-        Err(Error::from_hresult(result))
++    if result_code.is_err() {
++        Err(Error::from_hresult(result_code))
+     } else {
+         let console_handle = console_handle_uninit.assume_init();
+         Ok(console_handle)
+@@ -48,9 +47,8 @@ pub unsafe fn CreatePseudoConsole(
+ pub unsafe fn ResizePseudoConsole(hPC: HPCON, size: COORD) -> Result<()> {
+     let result_code = ConptyResizePseudoConsole(hPC.0 as *mut c_void, size);
+ 
+-    let result = HRESULT::from_nt(result_code);
+-    if result.is_err() {
+-        Err(Error::from_hresult(result))
++    if result_code.is_err() {
++        Err(Error::from_hresult(result_code))
+     } else {
+         Ok(())
+     }
+@@ -63,9 +61,8 @@ pub unsafe fn ResizePseudoConsole(hPC: HPCON, size: COORD) -> Result<()> {
+ pub unsafe fn ClearPseudoConsole(hPC: HPCON) -> Result<()> {
+     let result_code = ConptyClearPseudoConsole(hPC.0 as *mut c_void);
+ 
+-    let result = HRESULT::from_nt(result_code);
+-    if result.is_err() {
+-        Err(Error::from_hresult(result))
++    if result_code.is_err() {
++        Err(Error::from_hresult(result_code))
+     } else {
+         Ok(())
+     }
+@@ -75,9 +72,8 @@ pub unsafe fn ClearPseudoConsole(hPC: HPCON) -> Result<()> {
+ pub unsafe fn ClosePseudoConsole(hPC: HPCON) -> Result<()> {
+     let result_code = ConptyClosePseudoConsole(hPC.0 as *mut c_void);
+ 
+-    let result = HRESULT::from_nt(result_code);
+-    if result.is_err() {
+-        Err(Error::from_hresult(result))
++    if result_code.is_err() {
++        Err(Error::from_hresult(result_code))
+     } else {
+         Ok(())
+     }
+@@ -85,11 +81,10 @@ pub unsafe fn ClosePseudoConsole(hPC: HPCON) -> Result<()> {
+ 
+ #[cfg(all(feature = "conpty", feature = "conpty_local"))]
+ pub unsafe fn ShowHidePseudoConsole(hPC: HPCON, show: bool) -> Result<()> {
+-    let result_code = ConptyShowHidePseudoConsole(hPC.0 as *mut c_void, show);
++    let result_code = ConptyShowHidePseudoConsole(hPC.0 as *mut c_void, show.into());
+ 
+-    let result = HRESULT::from_nt(result_code);
+-    if result.is_err() {
+-        Err(Error::from_hresult(result))
++    if result_code.is_err() {
++        Err(Error::from_hresult(result_code))
+     } else {
+         Ok(())
+     }
