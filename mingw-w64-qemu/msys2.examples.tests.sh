@@ -576,6 +576,39 @@ function audioq35 {
 	audio "$DEVICE" "$DRIVER" "ich9-intel-hda"
 }
 
+function uefiForCode {
+	local VMDIR="$1" TYPE="$2"
+	FW="" FW_CODE=""
+	if firmwareAvailable OVMF.fd
+	then
+		FW_DIST="$(firmware OVMF.fd)"
+		if [[ "$TYPE" == "pflash" ]]
+		then
+			FW_CODE="$VMDIR/OVMF-code.fd"
+			echo2 "Extract CODE-Firmware from '$FW_DIST' to VM dir:"
+			echo2 "dd bs=8192 'if=$FW_DIST' 'of=$FW_CODE' skip=66 count=446"
+			dd bs=8192 "if=$FW_DIST" "of=$FW_CODE" skip=66 count=446
+		else
+			FW="$FW_DIST"
+		fi
+	elif firmwareAvailable edk2-x86_64-code.fd
+	then
+		FW_CODE="$(firmware edk2-x86_64-code.fd)"
+		if [[ "$TYPE" == "bios" ]]
+		then
+			FW="$VMDIR/OVMF.fd"
+			echo2 "Concatenate /dev/zero and '$FW_CODE' to '$FW'"
+			echo2 "dd bs=8192 if='/dev/zero' of='$FW' count=66"
+			dd bs=8192 if="/dev/zero" of="$FW" count=66
+			echo2 "cat '$FW_CODE' >> '$FW'"
+			cat "$FW_CODE" >> "$FW"
+		fi
+	else
+		return 1
+	fi
+	echo2
+}
+
 function uefiForPflashParams {
 	local VMDIR="$1" FW_DIST="" FW_VARS_DIST=""
 	FW_VARS="" FW_CODE=""
@@ -583,7 +616,7 @@ function uefiForPflashParams {
 	then
 		FW_DIST="$(firmware OVMF.fd)"
 		FW_VARS="$VMDIR/OVMF-vars.fd" FW_CODE="$VMDIR/OVMF-code.fd"
-		echo2 "Extract VARS- and CODE-Firmware from '$FW' to VM dir:"
+		echo2 "Extract VARS- and CODE-Firmware from '$FW_DIST' to VM dir:"
 		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-vars.fd' count=66"
 		dd bs=8192 if="$FW_DIST" of="$VMDIR/OVMF-vars.fd" count=66
 		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-code.fd' skip=66 count=446"
@@ -628,7 +661,17 @@ function qemuLiveDesktopUEFIPflashBlockDevices {
 	local VMDIR="$1"
 	download $LIVE_IMAGE_URL
 	testImageInDir "$VMDIR"
-	if uefiForPflashParams "$VMDIR"
+	if qemuMinVersion 11 1 90 && uefiForCode "$VMDIR" "pflash"
+	then
+		BLOCKDEVS=(
+			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
+			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
+			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
+			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
+		)
+	elif uefiForPflashParams "$VMDIR"
 	then
 		BLOCKDEVS=(
 			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
@@ -647,7 +690,17 @@ function qemuLiveDesktopUEFIBiosBlockDevices {
 	local VMDIR="$1"
 	download $LIVE_IMAGE_URL
 	testImageInDir "$VMDIR"
-	if uefiForBiosParam "$VMDIR"
+	if qemuMinVersion 11 1 90 && uefiForCode "$VMDIR" "bios"
+	then
+		BLOCKDEVS=(
+			-bios "$FW"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
+			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
+			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
+			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
+		)
+	elif uefiForBiosParam "$VMDIR"
 	then
 		BLOCKDEVS=(
 			-bios "$FW"
