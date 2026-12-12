@@ -1,0 +1,275 @@
+Use winpthreads on MinGW-w64 instead of folly's MSVC pthread emulation.
+
+This applies with GCC, and with clang when FOLLY_MINGW_WIN32_THREADS is OFF:
+CMake then finds winpthreads and FOLLY_HAVE_PTHREAD is 1.
+
+* PThread.h, Sched.h, Sched.cpp: include the real <pthread.h>/<sched.h>
+  instead of the emulation. Sched.h now includes Config.h, otherwise
+  FOLLY_HAVE_PTHREAD is undefined there when it is the first folly header.
+* ThreadLocalDetail.cpp: unlike POSIX, winpthreads runs a key's destructor
+  when the key was set even if its value was later reset to NULL, which
+  onThreadExit does itself. Ignore NULL; this crashed every thread that used
+  a ThreadLocal on exit (executors, futures, hazptr, ...).
+* ThreadName.cpp: thread names are Win32 thread descriptions. Map
+  std::thread::id to the Win32 thread id (libc++ runs std::thread on Win32
+  threads, libstdc++ on winpthreads) and pthread_t through
+  pthread_gethandle(), and read names back with GetThreadDescription.
+  Do not use SEH __try/__except, which MinGW lacks.
+
+--- a/folly/portability/PThread.h
++++ b/folly/portability/PThread.h
+@@ -18,7 +18,7 @@
+ 
+ #include <folly/portability/Config.h>
+ 
+-#if !defined(_WIN32)
++#if FOLLY_HAVE_PTHREAD && !defined(_MSC_VER)
+ 
+ #include <pthread.h>
+ 
+--- a/folly/portability/Sched.h
++++ b/folly/portability/Sched.h
+@@ -16,7 +16,9 @@
+ 
+ #pragma once
+ 
+-#ifndef _WIN32
++#include <folly/portability/Config.h>
++
++#if FOLLY_HAVE_PTHREAD && !defined(_MSC_VER)
+ #include <sched.h>
+ #else
+ #define SCHED_OTHER 0
+--- a/folly/portability/Sched.cpp
++++ b/folly/portability/Sched.cpp
+@@ -16,7 +16,7 @@
+ 
+ #include <folly/portability/Sched.h>
+ 
+-#ifdef _WIN32
++#if !FOLLY_HAVE_PTHREAD && defined(_WIN32)
+ #include <thread>
+ 
+ namespace folly {
+--- a/folly/detail/ThreadLocalDetail.cpp
++++ b/folly/detail/ThreadLocalDetail.cpp
+@@ -271,7 +271,8 @@
+   class PthreadKey {
+    public:
+     static void onThreadExit(void* ptr) {
+-      if (threadLocalShuttingDown.load(std::memory_order_acquire)) {
++      // winpthreads, unlike POSIX, may call the destructor with a NULL value.
++      if (!ptr || threadLocalShuttingDown.load(std::memory_order_acquire)) {
+         return;
+       }
+       ThreadEntryList* list = static_cast<ThreadEntryList*>(ptr);
+@@ -370,7 +371,9 @@
+  */
+ 
+ void StaticMetaBase::onThreadExit(void* ptr) {
+-  if (threadLocalShuttingDown.load(std::memory_order_acquire)) {
++  // winpthreads, unlike POSIX, calls key destructors for keys that were set
++  // even if the value was later reset to NULL (as done below).
++  if (!ptr || threadLocalShuttingDown.load(std::memory_order_acquire)) {
+     return;
+   }
+   folly::detail::thread_is_dying_mark();
+--- a/folly/system/ThreadName.cpp
++++ b/folly/system/ThreadName.cpp
+@@ -57,11 +57,21 @@
+ #define FOLLY_HAS_PTHREAD_SETNAME_NP_NAME 0
+ #endif // defined(__APPLE__)
+ 
++// MinGW: with libstdc++ std::thread runs on winpthreads and std::thread::id
++// wraps a pthread_t; with libc++ it runs on Win32 threads and std::thread::id
++// is the Win32 thread id. Either way thread names are Win32 descriptions.
++#if defined(_WIN32) && FOLLY_HAVE_PTHREAD && defined(__GLIBCXX__)
++#define FOLLY_DETAIL_STD_THREAD_IS_PTHREAD 1
++#else
++#define FOLLY_DETAIL_STD_THREAD_IS_PTHREAD 0
++#endif
++
+ namespace folly {
+ 
+ namespace {
+ 
+-#if FOLLY_HAVE_PTHREAD && !defined(_WIN32)
++#if FOLLY_HAVE_PTHREAD && \
++    (!defined(_WIN32) || FOLLY_DETAIL_STD_THREAD_IS_PTHREAD)
+ pthread_t stdTidToPthreadId(std::thread::id tid) {
+   static_assert(
+       std::is_same<pthread_t, std::thread::native_handle_type>::value,
+@@ -79,6 +89,77 @@
+ }
+ #endif
+ 
++#ifdef _WIN32
++DWORD pthreadToWin32ThreadId(pthread_t pid) {
++#if FOLLY_HAVE_PTHREAD
++  // winpthreads: pthread_t indexes its own thread table, not a Win32 id.
++  return GetThreadId(static_cast<HANDLE>(pthread_gethandle(pid)));
++#else
++  return pthread_getw32threadid_np(pid);
++#endif
++}
++
++DWORD stdTidToWin32ThreadId(std::thread::id tid) {
++#if FOLLY_DETAIL_STD_THREAD_IS_PTHREAD
++  return pthreadToWin32ThreadId(stdTidToPthreadId(tid));
++#else
++  static_assert(
++      sizeof(DWORD) == sizeof(std::thread::id),
++      "This assumes std::thread::id is a thin wrapper around "
++      "the Win32 thread id, but that doesn't appear to be true.");
++  // std::thread::id is a thin wrapper around the Windows thread ID,
++  // so just extract it.
++  DWORD id;
++  std::memcpy(&id, &tid, sizeof(id));
++  return id;
++#endif
++}
++
++typedef HRESULT(__stdcall* GetThreadDescriptionFn)(HANDLE, PWSTR*);
++
++Optional<std::string> getThreadNameWindows(DWORD id) noexcept {
++  // GetModuleHandle does not increment the module's reference count,
++  // but kernelbase.dll won't be unloaded.
++  static const auto getThreadDescription =
++      reinterpret_cast<GetThreadDescriptionFn>(GetProcAddress(
++          GetModuleHandleW(L"kernelbase.dll"), "GetThreadDescription"));
++  if (!getThreadDescription || id == 0) {
++    return none;
++  }
++
++  HANDLE thread = id == GetCurrentThreadId()
++      ? GetCurrentThread()
++      : OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
++  if (!thread) {
++    return none;
++  }
++  SCOPE_EXIT {
++    if (id != GetCurrentThreadId()) {
++      CloseHandle(thread);
++    }
++  };
++
++  PWSTR wname = nullptr;
++  if (FAILED(getThreadDescription(thread, &wname)) || !wname) {
++    return none;
++  }
++  SCOPE_EXIT {
++    LocalFree(wname);
++  };
++
++  int size =
++      WideCharToMultiByte(CP_UTF8, 0, wname, -1, nullptr, 0, nullptr, nullptr);
++  if (size <= 0) {
++    return none;
++  }
++  std::string name(size_t(size), '\0');
++  WideCharToMultiByte(
++      CP_UTF8, 0, wname, -1, name.data(), size, nullptr, nullptr);
++  name.resize(size_t(size) - 1); // Drop the terminating zero.
++  return name;
++}
++#endif
++
+ } // namespace
+ 
+ bool canSetCurrentThreadName() {
+@@ -101,7 +182,7 @@
+ 
+ static constexpr size_t kMaxThreadNameLength = 16;
+ 
+-#if FOLLY_HAVE_PTHREAD
++#if FOLLY_HAVE_PTHREAD && !defined(_WIN32)
+ static Optional<std::string> getPThreadName(pthread_t pid) {
+ #if (                                           \
+     FOLLY_HAS_PTHREAD_SETNAME_NP_THREAD_NAME || \
+@@ -119,7 +200,11 @@
+ #endif
+ 
+ Optional<std::string> getThreadName(std::thread::id id) {
+-#if (                                           \
++#if defined(_WIN32)
++  if (id != std::thread::id()) {
++    return getThreadNameWindows(stdTidToWin32ThreadId(id));
++  }
++#elif (                                         \
+     FOLLY_HAS_PTHREAD_SETNAME_NP_THREAD_NAME || \
+     FOLLY_HAS_PTHREAD_SETNAME_NP_NAME) &&       \
+     !defined(__ANDROID__)
+@@ -139,7 +224,9 @@
+ } // namespace folly
+ 
+ Optional<std::string> getCurrentThreadName() {
+-#if FOLLY_HAVE_PTHREAD
++#if defined(_WIN32)
++  return getThreadNameWindows(GetCurrentThreadId());
++#elif FOLLY_HAVE_PTHREAD
+   return getPThreadName(pthread_self());
+ #else
+   return getThreadName(std::this_thread::get_id());
+@@ -237,6 +324,7 @@
+ 
+   TNIUnion tniUnion = {{0x1000, trimmed, id, 0}};
+ 
++#ifdef _MSC_VER
+   // SEH requires no use of C++ object destruction semantics in this stack
+   // frame.
+   __try {
+@@ -248,19 +336,15 @@
+     // Swallow the exception when a debugger isn't attached.
+   }
+   return true;
++#else
++  // No __try/__except: an unhandled exception would kill the process.
++  (void)tniUnion;
++  (void)kMSVCException;
++  return false;
++#endif
+ }
+ 
+-bool setThreadNameWindows(std::thread::id tid, std::string_view name) {
+-  static_assert(
+-      sizeof(DWORD) == sizeof(std::thread::id),
+-      "This assumes std::thread::id is a thin wrapper around "
+-      "the Win32 thread id, but that doesn't appear to be true.");
+-
+-  // std::thread::id is a thin wrapper around the Windows thread ID,
+-  // so just extract it.
+-  DWORD id;
+-  std::memcpy(&id, &tid, sizeof(id));
+-
++bool setThreadNameWindows(DWORD id, std::string_view name) {
+   // First, try the Windows 10 1607 SetThreadDescription call.
+   if (setThreadNameWindowsViaDescription(id, name)) {
+     return true;
+@@ -276,7 +360,7 @@
+ 
+ bool setThreadName(std::thread::id tid, std::string_view name) {
+ #ifdef _WIN32
+-  return setThreadNameWindows(tid, name);
++  return setThreadNameWindows(stdTidToWin32ThreadId(tid), name);
+ #else
+   return setThreadName(stdTidToPthreadId(tid), name);
+ #endif
+@@ -284,17 +368,7 @@
+ 
+ bool setThreadName(pthread_t pid, std::string_view name) {
+ #ifdef _WIN32
+-  static_assert(
+-      sizeof(unsigned int) == sizeof(std::thread::id),
+-      "This assumes std::thread::id is a thin wrapper around "
+-      "the thread id as an unsigned int, but that doesn't appear to be true.");
+-
+-  // std::thread::id is a thin wrapper around an integral thread id,
+-  // so just stick the ID in.
+-  unsigned int tid = pthread_getw32threadid_np(pid);
+-  std::thread::id id;
+-  std::memcpy(&id, &tid, sizeof(id));
+-  return setThreadName(id, name);
++  return setThreadNameWindows(pthreadToWin32ThreadId(pid), name);
+ #else
+   name = name.substr(0, kMaxThreadNameLength - 1);
+   char buf[kMaxThreadNameLength] = {};

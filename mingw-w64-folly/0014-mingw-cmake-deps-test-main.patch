@@ -1,0 +1,159 @@
+Fix MinGW-w64 dependency lookup, jemalloc linking and the tests' main().
+
+* cmake/folly-deps.cmake: bzip2 and lz4 (built with make) ship no CMake
+  package config, so find_package(... CONFIG) did not find them and folly
+  was built without bzip2 and lz4 support. Fall back to CMake's FindBZip2
+  and to find_path()/find_library() for lz4.
+* cmake/folly-deps.cmake: the UCRT64 jemalloc also exports operator
+  new/delete. Linked before the C++ runtime (which the driver appends last),
+  every module linking folly took new/delete from jemalloc while libstdc++,
+  glog, gtest etc. use the CRT heap, so memory was freed on the wrong heap
+  (heap corruption, crashes at exit). List the C++ runtime before jemalloc.
+* CMakeLists.txt: TestMain.cpp was part of the folly_test_support DLL. GCC
+  makes main() call __main(), which inside a DLL runs the DLL's static
+  constructors a second time, so gflags aborted on the duplicate flags of
+  CodingTestUtils.cpp in every test. Build main() into a static archive,
+  which tests that define their own main() do not pull in.
+* cmake/FollyFunctions.cmake: every test had a hardcoded TIMEOUT 120, which
+  ctest --timeout cannot raise; some slow tests need longer on Windows. Make
+  it the FOLLY_TEST_TIMEOUT cache variable (default 120).
+* cmake/FollyFunctions.cmake: the libraries kept out of the monolithic folly
+  (follybenchmark, folly_memcpy-use, the crypto ones, ...) were installed
+  with LIBRARY and ARCHIVE destinations only. A DLL is a RUNTIME artifact,
+  so only the import libraries were installed and the DLLs were missing.
+--- a/cmake/folly-deps.cmake
++++ b/cmake/folly-deps.cmake
+@@ -367,6 +367,13 @@
+     message(STATUS "BZip2::BZip2 library: ${BZIP2_LIBRARIES}")
+   endif ()
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${BZIP2_INCLUDE_DIRS})
++else ()
++  # bzip2 usually ships no CMake package config; use CMake's FindBZip2.
++  find_package(BZip2 MODULE)
++  set(FOLLY_HAVE_LIBBZ2 ${BZIP2_FOUND})
++  if (BZIP2_FOUND)
++    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${BZIP2_INCLUDE_DIRS})
++  endif ()
+ endif ()
+ folly_add_external_library(bz2 LIBRARIES ${BZIP2_LIBRARIES})
+ 
+@@ -388,6 +395,17 @@
+     message(STATUS "lz4::lz4 library: ${LZ4_LIBRARY}")
+   endif ()
+   list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LZ4_INCLUDE_DIR})
++else ()
++  # lz4 built with make ships only a pkg-config file; find it directly.
++  find_path(LZ4_INCLUDE_DIR NAMES lz4.h)
++  find_library(LZ4_LIBRARY NAMES lz4 liblz4)
++  if (LZ4_INCLUDE_DIR AND LZ4_LIBRARY)
++    set(FOLLY_HAVE_LIBLZ4 ON)
++    message(STATUS "lz4 library: ${LZ4_LIBRARY}")
++    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${LZ4_INCLUDE_DIR})
++  else ()
++    set(FOLLY_HAVE_LIBLZ4 OFF)
++  endif ()
+ endif ()
+ folly_add_external_library(lz4 LIBRARIES ${LZ4_LIBRARY})
+ 
+@@ -442,6 +460,17 @@
+   find_library(JEMALLOC_LIBRARY NAMES jemalloc)
+   if (JEMALLOC_INCLUDE_DIR AND JEMALLOC_LIBRARY)
+     message(STATUS "Found jemalloc: ${JEMALLOC_LIBRARY}")
++    # Some jemalloc builds also export operator new/delete. Binding those
++    # from jemalloc while the C++ runtime and other DLLs use the CRT heap
++    # frees memory on the wrong heap, so list the C++ runtime first: the
++    # linker then takes new/delete from it and only je_* from jemalloc.
++    if (MINGW)
++      if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++        list(APPEND FOLLY_LINK_LIBRARIES stdc++)
++      else ()
++        list(APPEND FOLLY_LINK_LIBRARIES c++)
++      endif ()
++    endif ()
+     list(APPEND FOLLY_LINK_LIBRARIES ${JEMALLOC_LIBRARY})
+   endif ()
+ endif ()
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -533,9 +533,17 @@
+     set(HAVE_CMAKE_GTEST OFF)
+   endif ()
+ 
++  # MinGW: a main() inside a DLL calls __main(), which runs the DLL's static
++  # constructors a second time (gflags then aborts on duplicate flags). Keep
++  # main() in a static archive, which tests that define main() do not pull.
++  if (MINGW)
++    set(_folly_test_main_src)
++  else ()
++    set(_folly_test_main_src ${FOLLY_DIR}/test/common/TestMain.cpp)
++  endif ()
+   add_library(
+     folly_test_support
+-    ${FOLLY_DIR}/test/common/TestMain.cpp
++    ${_folly_test_main_src}
+     ${FOLLY_DIR}/test/FBVectorTestUtil.cpp
+     ${FOLLY_DIR}/test/DeterministicSchedule.cpp
+     ${FOLLY_DIR}/test/DeterministicSchedule.h
+@@ -601,6 +609,18 @@
+   # Some tests call the optional libraries directly, which a shared folly does
+   # not pass on.
+   target_link_libraries(folly_test_support PUBLIC ${folly_external_libraries})
++  if (MINGW)
++    add_library(folly_test_support_main STATIC
++      ${FOLLY_DIR}/test/common/TestMain.cpp)
++    apply_folly_compile_options_to_target(folly_test_support_main)
++    target_compile_definitions(folly_test_support_main
++      PUBLIC ${LIBGMOCK_DEFINES})
++    target_include_directories(folly_test_support_main
++      SYSTEM PUBLIC ${LIBGMOCK_INCLUDE_DIR} ${GTEST_INCLUDE_DIRS})
++    target_link_libraries(folly_test_support_main
++      PUBLIC folly ${LIBGMOCK_LIBRARIES} glog::glog)
++    target_link_libraries(folly_test_support INTERFACE folly_test_support_main)
++  endif ()
+ 
+   folly_define_tests(
+     DIRECTORY
+--- a/cmake/FollyFunctions.cmake
++++ b/cmake/FollyFunctions.cmake
+@@ -287,6 +287,9 @@
+     math(EXPR cur_dir "${cur_dir} + 1")
+   endwhile ()
+ 
++  # The TIMEOUT test property takes precedence over ctest --timeout.
++  set(FOLLY_TEST_TIMEOUT 120 CACHE STRING "Timeout of each test in seconds")
++
+   set(cur_test 0)
+   while (cur_test LESS test_count)
+     set(cur_test_name ${test_${cur_test}_name})
+@@ -333,14 +336,16 @@
+             WORKING_DIRECTORY "${TOP_DIR}"
+             TEST_PREFIX "${cur_test_name}."
+             TEST_LIST test_cases)
+-          set_tests_properties(${test_cases} PROPERTIES TIMEOUT 120)
++          set_tests_properties(${test_cases}
++            PROPERTIES TIMEOUT ${FOLLY_TEST_TIMEOUT})
+         else ()
+           # Otherwise add each test executable as a single test.
+           add_test(
+             NAME ${cur_test_name}
+             COMMAND ${cur_test_name}
+             WORKING_DIRECTORY "${TOP_DIR}")
+-          set_tests_properties(${cur_test_name} PROPERTIES TIMEOUT 120)
++          set_tests_properties(${cur_test_name}
++            PROPERTIES TIMEOUT ${FOLLY_TEST_TIMEOUT})
+         endif ()
+       endif ()
+       if (NOT "x${test_${cur_test}_content_dir}" STREQUAL "x")
+@@ -870,10 +875,11 @@
+                                "${_target_name}|PRIVATE|${_deps_str}")
+     endif ()
+ 
+-    # Install the SHARED library
++    # Install the SHARED library (a DLL is a RUNTIME artifact)
+     install(
+       TARGETS ${_target_name}
+       EXPORT folly
++      RUNTIME DESTINATION bin
+       LIBRARY DESTINATION ${LIB_INSTALL_DIR}
+       ARCHIVE DESTINATION ${LIB_INSTALL_DIR})
+   else ()
