@@ -1,0 +1,835 @@
+Fixes for building Qt 5.15 WebEngine (Chromium 87) with clang64 (clang/libc++ 23)
+and mingw-w64, ported from the Qt6 mingw patch set where possible:
+
+- skia: SkTArray.h needs <algorithm> with current libc++; skcms: replace the
+  removed __builtin_ia32_vcvtph2ps256 with _mm256_cvtph_ps.
+- base: ETW export is built again; supply evntprov.h constants missing from
+  mingw-w64 via mingw_compat/win.h.
+- media: Media Foundation / DirectShow capture is built again (ksguid,
+  mingw_compat/ksmedia.h, __CRT_UUID_DECL for SinkFilter, mingw_compat/mf.h for
+  ICodecAPI); WinRT MIDI stays disabled and its caller is guarded.
+- content: installed-app provider and MSAA event recorder are built again; the
+  UIA recorder (needs ATL) stays out; ILauncherStatics4 path stubbed.
+- device: define the Bluetooth LE interface GUIDs.
+- sandbox: link ntdll/userenv; no GetExceptionCode() under SEH emulation;
+  array forms of the NT_ALLOC/NT_PAGE placement new/delete so the early
+  interceptors never use the CRT heap; pad CrossCallParams on mingw x64 so
+  the Itanium ABI does not place ActualCallParams::param_info_ in its tail
+  padding (otherwise the broker rejects every IPC as malformed and the
+  sandboxed renderer cannot open any font -> FontCache::CrashWithFontInfo).
+- base, boringssl: TLS thread-exit callbacks go into .CRT$XL? via
+  __attribute__((section)) (MSVC #pragma const_seg is ignored by mingw).
+- Code the older patches had disabled with COMPILER_MSVC guards is built again
+  (WRL is complete); what it needs on mingw:
+  - base: core_winrt_util.h includes string_piece.h (WStringPiece must be
+    complete for clang); win_util.cc: mingw_compat/win.h for mdmregistration.h,
+    tchar.h before strsafe.h.
+  - system_media_controls: windows.media.h + mingw_compat/winrt.h (as qt6).
+  - audio: mingw_compat/ksmedia.h (KSAUDIO_SPEAKER_*); video capture:
+    mingw_compat/camera.h (KSCATEGORY_SENSOR_CAMERA).
+  - shape detection: WinRT face detection built, generic text detector
+    (no windows.media.ocr.h) (as qt6).
+  - skia: GDI glyph-cache limit applies to all Windows builds; only the MSVC
+    flags stay MSVC-only.
+  - hid: wdmguid.h does not exist in mingw-w64 (and is not needed).
+  - IME: IMM32 input method and WRL input pane are used; TSF (ATL in this
+    chromium: tsf_event_router) stays out, tsf_input_scope is built and
+    IID_ITfInputScope defined.
+  - WinRT-only providers that are not built on mingw (as qt6): Bluetooth uses
+    the classic adapter, sensors the Win32 provider, geolocation the network
+    provider only.
+  - accessibility formatter: define UIA_SelectionPattern2Id; blink elastic
+    overscroll: qualify ::features (jumbo name clash).
+- process.pro: pass sandbox objects via response files (command line limit),
+  define NDEBUG in release to match chromium.
+- qwebengine_convert_dict.pro: -wd4577 is MSVC-only.
+diff --git a/src/3rdparty/chromium/base/threading/thread_local_storage_win.cc b/src/3rdparty/chromium/base/threading/thread_local_storage_win.cc
+--- a/src/3rdparty/chromium/base/threading/thread_local_storage_win.cc
++++ b/src/3rdparty/chromium/base/threading/thread_local_storage_win.cc
+@@ -83,7 +83,16 @@
+ // The linker must not discard p_thread_callback_base.  (We force a reference
+ // to this variable with a linker /INCLUDE:symbol pragma to ensure that.) If
+ // this variable is discarded, the OnThreadExit function will never be called.
+-#ifdef _WIN64
++#if defined(__MINGW32__)
++
++// MinGW compilers ignore #pragma comment(linker)/const_seg/data_seg, so the
++// variable would land in .rdata and never be called. Place it explicitly;
++// `used` keeps it alive through --gc-sections.
++extern const PIMAGE_TLS_CALLBACK p_thread_callback_base;
++__attribute__((section(".CRT$XLB"), used))
++const PIMAGE_TLS_CALLBACK p_thread_callback_base = OnThreadExit;
++
++#elif defined(_WIN64)
+ 
+ // .CRT section is merged with .rdata on x64 so it must be constant data.
+ #pragma const_seg(".CRT$XLB")
+diff --git a/src/3rdparty/chromium/base/trace_event/trace_logging_minimal_win.cc b/src/3rdparty/chromium/base/trace_event/trace_logging_minimal_win.cc
+--- a/src/3rdparty/chromium/base/trace_event/trace_logging_minimal_win.cc
++++ b/src/3rdparty/chromium/base/trace_event/trace_logging_minimal_win.cc
+@@ -5,6 +5,9 @@
+ #include "base/trace_event/trace_logging_minimal_win.h"
+ 
+ #include <evntrace.h>
++#if defined(__MINGW32__)
++#include "mingw_compat/win.h"
++#endif
+ 
+ #include "base/check_op.h"
+ 
+diff --git a/src/3rdparty/chromium/base/win/core_winrt_util.h b/src/3rdparty/chromium/base/win/core_winrt_util.h
+--- a/src/3rdparty/chromium/base/win/core_winrt_util.h
++++ b/src/3rdparty/chromium/base/win/core_winrt_util.h
+@@ -12,6 +12,7 @@
+ 
+ #include "base/base_export.h"
+ #include "base/strings/string16.h"
++#include "base/strings/string_piece.h"
+ #include "base/win/scoped_hstring.h"
+ 
+ namespace base {
+diff --git a/src/3rdparty/chromium/base/win/win_util.cc b/src/3rdparty/chromium/base/win/win_util.cc
+--- a/src/3rdparty/chromium/base/win/win_util.cc
++++ b/src/3rdparty/chromium/base/win/win_util.cc
+@@ -11,7 +11,11 @@
+ #include <shobjidl.h>  // Must be before propkey.
+ 
+ #include <inspectable.h>
++#if defined(__MINGW32__)
++#include "mingw_compat/win.h"
++#else
+ #include <mdmregistration.h>
++#endif
+ #include <objbase.h>
+ #include <propkey.h>
+ #include <psapi.h>
+@@ -22,8 +26,8 @@
+ #include <signal.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+-#include <strsafe.h>
+ #include <tchar.h>  // Must be before tpcshrd.h or for any use of _T macro
++#include <strsafe.h>  // mingw-w64: must come after tchar.h
+ #include <tpcshrd.h>
+ #include <uiviewsettingsinterop.h>
+ #include <windows.ui.viewmanagement.h>
+diff --git a/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.cc b/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.cc
+--- a/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.cc
++++ b/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.cc
+@@ -5,10 +5,20 @@
+ #include "components/system_media_controls/win/system_media_controls_win.h"
+ 
+ #include <systemmediatransportcontrolsinterop.h>
++#if defined(__MINGW32__)
++// mingw-w64 has no windows.media.control.h; everything used here is in
++// ABI::Windows::Media, which the SDK header only pulls in from windows.media.h.
++#include <windows.media.h>
++#else
+ #include <windows.media.control.h>
++#endif
+ #include <wrl/client.h>
+ #include <wrl/event.h>
+ 
++#if defined(__MINGW32__)
++#include "mingw_compat/winrt.h"
++#endif
++
+ #include "base/strings/string_piece.h"
+ #include "base/win/core_winrt_util.h"
+ #include "base/win/scoped_hstring.h"
+diff --git a/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.h b/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.h
+--- a/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.h
++++ b/src/3rdparty/chromium/components/system_media_controls/win/system_media_controls_win.h
+@@ -6,7 +6,13 @@
+ #define COMPONENTS_SYSTEM_MEDIA_CONTROLS_WIN_SYSTEM_MEDIA_CONTROLS_WIN_H_
+ 
+ #include <windows.foundation.h>
++#if defined(__MINGW32__)
++// mingw-w64 has no windows.media.control.h; everything used here is in
++// ABI::Windows::Media, which the SDK header only pulls in from windows.media.h.
++#include <windows.media.h>
++#else
+ #include <windows.media.control.h>
++#endif
+ #include <wrl/client.h>
+ 
+ #include "base/memory/singleton.h"
+diff --git a/src/3rdparty/chromium/content/browser/accessibility/accessibility_event_recorder_win.cc b/src/3rdparty/chromium/content/browser/accessibility/accessibility_event_recorder_win.cc
+--- a/src/3rdparty/chromium/content/browser/accessibility/accessibility_event_recorder_win.cc
++++ b/src/3rdparty/chromium/content/browser/accessibility/accessibility_event_recorder_win.cc
+@@ -146,7 +146,10 @@
+   return {
+       {"blink", &AccessibilityEventRecorder::Create},
+       {"win", &AccessibilityEventRecorder::Create},
++#if !defined(__MINGW32__)
++      // The UIA recorder needs ATL, which mingw-w64 does not provide.
+       {"uia", &AccessibilityEventRecorderUia::CreateUia},
++#endif
+   };
+ }
+ 
+diff --git a/src/3rdparty/chromium/content/browser/accessibility/accessibility_tree_formatter_utils_win.cc b/src/3rdparty/chromium/content/browser/accessibility/accessibility_tree_formatter_utils_win.cc
+--- a/src/3rdparty/chromium/content/browser/accessibility/accessibility_tree_formatter_utils_win.cc
++++ b/src/3rdparty/chromium/content/browser/accessibility/accessibility_tree_formatter_utils_win.cc
+@@ -16,6 +16,11 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "third_party/iaccessible2/ia2_api_all.h"
+ 
++#if defined(__MINGW32__) && !defined(UIA_SelectionPattern2Id)
++// Missing from mingw-w64's uiautomationclient.h.
++#define UIA_SelectionPattern2Id 10034
++#endif
++
+ namespace content {
+ namespace {
+ struct PlatformConstantToNameEntry {
+diff --git a/src/3rdparty/chromium/content/browser/BUILD.gn b/src/3rdparty/chromium/content/browser/BUILD.gn
+--- a/src/3rdparty/chromium/content/browser/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/BUILD.gn
+@@ -2283,6 +2283,13 @@
+       "renderer_host/virtual_keyboard_controller_win.h",
+       "utility_sandbox_delegate_win.cc",
+     ]
++    if (is_mingw) {
++      # The UIA event recorder needs ATL, which mingw-w64 does not provide.
++      sources -= [
++        "accessibility/accessibility_event_recorder_uia_win.cc",
++        "accessibility/accessibility_event_recorder_uia_win.h",
++      ]
++    }
+     defines += [
+       # This prevents the inclusion of atlhost.h which paired
+       # with the windows 8 sdk it does the wrong thing.
+diff --git a/src/3rdparty/chromium/content/browser/installedapp/installed_app_provider_impl_win.cc b/src/3rdparty/chromium/content/browser/installedapp/installed_app_provider_impl_win.cc
+--- a/src/3rdparty/chromium/content/browser/installedapp/installed_app_provider_impl_win.cc
++++ b/src/3rdparty/chromium/content/browser/installedapp/installed_app_provider_impl_win.cc
+@@ -30,10 +30,13 @@
+ using ABI::Windows::Foundation::IUriRuntimeClass;
+ using ABI::Windows::Foundation::IUriRuntimeClassFactory;
+ using ABI::Windows::Foundation::Collections::IVectorView;
++#if !defined(__MINGW32__)
+ using ABI::Windows::System::ILauncherStatics4;
++#endif
+ using Microsoft::WRL::Callback;
+ using Microsoft::WRL::ComPtr;
+ 
++#if !defined(__MINGW32__)
+ namespace {
+ 
+ constexpr size_t kMaxAllowedRelatedApps = 3;
+@@ -100,11 +103,16 @@
+ }
+ 
+ }  // namespace
++#endif  // !defined(__MINGW32__)
+ 
+ void FilterInstalledAppsForWin(
+     std::vector<blink::mojom::RelatedApplicationPtr> related_apps,
+     blink::mojom::InstalledAppProvider::FilterInstalledAppsCallback callback,
+     const GURL frame_url) {
++#if defined(__MINGW32__)
++  // mingw-w64 windows.system.h lacks ILauncherStatics4: report no apps.
++  std::move(callback).Run(std::vector<blink::mojom::RelatedApplicationPtr>());
++#else
+   if (!base::win::ScopedHString::ResolveCoreWinRTStringDelayload() ||
+       !base::win::ResolveCoreWinRTDelayload()) {
+     std::move(callback).Run(std::vector<blink::mojom::RelatedApplicationPtr>());
+@@ -158,6 +166,7 @@
+       std::move(enum_operation),
+       base::BindOnce(&OnGetAppUrlHandlers, std::move(related_apps),
+                      std::move(callback)));
++#endif  // defined(__MINGW32__)
+ }
+ 
+ }  // namespace installed_app_provider_win
+diff --git a/src/3rdparty/chromium/device/bluetooth/bluetooth_adapter_win.cc b/src/3rdparty/chromium/device/bluetooth/bluetooth_adapter_win.cc
+--- a/src/3rdparty/chromium/device/bluetooth/bluetooth_adapter_win.cc
++++ b/src/3rdparty/chromium/device/bluetooth/bluetooth_adapter_win.cc
+@@ -21,7 +21,9 @@
+ #include "base/threading/thread_task_runner_handle.h"
+ #include "base/win/windows_version.h"
+ #include "device/base/features.h"
++#if !defined(__MINGW32__)
+ #include "device/bluetooth/bluetooth_adapter_winrt.h"
++#endif
+ #include "device/bluetooth/bluetooth_classic_win.h"
+ #include "device/bluetooth/bluetooth_device_win.h"
+ #include "device/bluetooth/bluetooth_discovery_session_outcome.h"
+@@ -40,8 +42,13 @@
+ 
+ // static
+ scoped_refptr<BluetoothAdapter> BluetoothAdapterWin::CreateAdapter() {
++#if !defined(__MINGW32__)
++  // mingw-w64's WinRT headers lack most of the Bluetooth LE advertisement,
++  // pairing and GATT interfaces BluetoothAdapterWinrt needs, so those sources
++  // are not built; use the classic Win32 adapter instead.
+   if (UseNewBLEWinImplementation())
+     return base::WrapRefCounted(new BluetoothAdapterWinrt());
++#endif
+ 
+   return BluetoothAdapterWin::CreateClassicAdapter();
+ }
+diff --git a/src/3rdparty/chromium/device/bluetooth/bluetooth_low_energy_win.cc b/src/3rdparty/chromium/device/bluetooth/bluetooth_low_energy_win.cc
+--- a/src/3rdparty/chromium/device/bluetooth/bluetooth_low_energy_win.cc
++++ b/src/3rdparty/chromium/device/bluetooth/bluetooth_low_energy_win.cc
+@@ -18,6 +18,16 @@
+ #include "base/win/windows_version.h"
+ #include "third_party/re2/src/re2/re2.h"
+ 
++#if defined(__MINGW32__)
++// bthledef.h only declares these; MSVC gets them from bthprops/uuid.lib.
++extern "C" {
++DECLSPEC_SELECTANY extern const GUID GUID_BLUETOOTHLE_DEVICE_INTERFACE = {
++    0x781aee18, 0x7733, 0x4ce4, {0xad, 0xd0, 0x91, 0xf4, 0x1c, 0x67, 0xb5, 0x92}};
++DECLSPEC_SELECTANY extern const GUID GUID_BLUETOOTH_GATT_SERVICE_DEVICE_INTERFACE = {
++    0x6e3bb679, 0x4372, 0x40c8, {0x9e, 0xaa, 0x45, 0x09, 0xdf, 0x26, 0x0c, 0xd8}};
++}
++#endif
++
+ namespace {
+ 
+ using device::win::DeviceRegistryPropertyValue;
+diff --git a/src/3rdparty/chromium/media/audio/BUILD.gn b/src/3rdparty/chromium/media/audio/BUILD.gn
+--- a/src/3rdparty/chromium/media/audio/BUILD.gn
++++ b/src/3rdparty/chromium/media/audio/BUILD.gn
+@@ -208,6 +208,9 @@
+       "setupapi",
+       "winmm",
+     ]
++    if (is_mingw) {
++      libs += [ "ksguid" ]
++    }
+   }
+ 
+   if (is_android) {
+diff --git a/src/3rdparty/chromium/media/audio/win/core_audio_util_win.cc b/src/3rdparty/chromium/media/audio/win/core_audio_util_win.cc
+--- a/src/3rdparty/chromium/media/audio/win/core_audio_util_win.cc
++++ b/src/3rdparty/chromium/media/audio/win/core_audio_util_win.cc
+@@ -6,6 +6,9 @@
+ 
+ #include <comdef.h>
+ #include <devicetopology.h>
++#if defined(__MINGW32__)
++#include "mingw_compat/ksmedia.h"
++#endif
+ #include <functiondiscoverykeys_devpkey.h>
+ #include <objbase.h>
+ #include <stddef.h>
+diff --git a/src/3rdparty/chromium/media/capture/video/win/sink_filter_win.h b/src/3rdparty/chromium/media/capture/video/win/sink_filter_win.h
+--- a/src/3rdparty/chromium/media/capture/video/win/sink_filter_win.h
++++ b/src/3rdparty/chromium/media/capture/video/win/sink_filter_win.h
+@@ -83,4 +83,12 @@
+ 
+ }  // namespace media
+ 
++#if defined(__MINGW32__)
++// MinGW's __uuidof() needs an explicit specialization; __declspec(uuid) alone
++// does not provide one.
++__CRT_UUID_DECL(media::SinkFilter,
++                0x88cdbbdc, 0xa73b, 0x4afa,
++                0xac, 0xbf, 0x15, 0xd5, 0xe2, 0xce, 0x12, 0xc3)
++#endif
++
+ #endif  // MEDIA_CAPTURE_VIDEO_WIN_SINK_FILTER_WIN_H_
+diff --git a/src/3rdparty/chromium/media/capture/video/win/video_capture_device_factory_win.h b/src/3rdparty/chromium/media/capture/video/win/video_capture_device_factory_win.h
+--- a/src/3rdparty/chromium/media/capture/video/win/video_capture_device_factory_win.h
++++ b/src/3rdparty/chromium/media/capture/video/win/video_capture_device_factory_win.h
+@@ -15,6 +15,10 @@
+ #include <windows.devices.enumeration.h>
+ #include <wrl.h>
+ 
++#if defined(__MINGW32__)
++#include "mingw_compat/camera.h"
++#endif
++
+ #include "base/macros.h"
+ #include "base/threading/thread.h"
+ #include "media/base/win/mf_initializer.h"
+diff --git a/src/3rdparty/chromium/media/capture/video/win/video_capture_device_win.cc b/src/3rdparty/chromium/media/capture/video/win/video_capture_device_win.cc
+--- a/src/3rdparty/chromium/media/capture/video/win/video_capture_device_win.cc
++++ b/src/3rdparty/chromium/media/capture/video/win/video_capture_device_win.cc
+@@ -25,6 +25,10 @@
+ #include "media/capture/video/win/metrics.h"
+ #include "media/capture/video/win/video_capture_device_utils_win.h"
+ 
++#if defined(__MINGW32__)
++#include "mingw_compat/ksmedia.h"
++#endif
++
+ using base::win::ScopedCoMem;
+ using base::win::ScopedVariant;
+ using Microsoft::WRL::ComPtr;
+diff --git a/src/3rdparty/chromium/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc b/src/3rdparty/chromium/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc
+--- a/src/3rdparty/chromium/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc
++++ b/src/3rdparty/chromium/media/gpu/windows/media_foundation_video_encode_accelerator_win.cc
+@@ -7,6 +7,10 @@
+ #pragma warning(push)
+ #pragma warning(disable : 4800)  // Disable warning for added padding.
+ 
++#if defined(__MINGW32__)
++// Must precede <codecapi.h>; also supplies __uuidof(ICodecAPI).
++#include "mingw_compat/mf.h"
++#endif
+ #include <codecapi.h>
+ #include <mferror.h>
+ #include <mftransform.h>
+diff --git a/src/3rdparty/chromium/media/midi/midi_manager_win.cc b/src/3rdparty/chromium/media/midi/midi_manager_win.cc
+--- a/src/3rdparty/chromium/media/midi/midi_manager_win.cc
++++ b/src/3rdparty/chromium/media/midi/midi_manager_win.cc
+@@ -892,10 +892,13 @@
+ }
+ 
+ MidiManager* MidiManager::Create(MidiService* service) {
++#if !defined(__MINGW32__)
++  // mingw-w64 lacks windows.devices.midi.h; midi_manager_winrt is not built.
+   if (base::FeatureList::IsEnabled(features::kMidiManagerWinrt) &&
+       base::win::GetVersion() >= base::win::Version::WIN10) {
+     return new MidiManagerWinrt(service);
+   }
++#endif
+   return new MidiManagerWin(service);
+ }
+ 
+diff --git a/src/3rdparty/chromium/sandbox/win/BUILD.gn b/src/3rdparty/chromium/sandbox/win/BUILD.gn
+--- a/src/3rdparty/chromium/sandbox/win/BUILD.gn
++++ b/src/3rdparty/chromium/sandbox/win/BUILD.gn
+@@ -199,6 +199,13 @@
+     "//base:base_static",
+     "//sandbox:common",
+   ]
++
++  if (is_mingw) {
++    libs = [
++      "ntdll",
++      "userenv",
++    ]
++  }
+ }
+ 
+ test("sbox_integration_tests") {
+diff --git a/src/3rdparty/chromium/sandbox/win/src/crosscall_params.h b/src/3rdparty/chromium/sandbox/win/src/crosscall_params.h
+--- a/src/3rdparty/chromium/sandbox/win/src/crosscall_params.h
++++ b/src/3rdparty/chromium/sandbox/win/src/crosscall_params.h
+@@ -162,6 +162,14 @@
+   uint32_t is_in_out_;
+   CrossCallReturn call_return;
+   const uint32_t params_count_;
++#if defined(__MINGW32__) && defined(_WIN64)
++  // The Itanium C++ ABI (MinGW) reuses the tail padding of a non-POD base for
++  // derived members, so without this ActualCallParams::param_info_ would start
++  // at offset 100 instead of sizeof(CrossCallParams) == 104. The server-side
++  // validation (CrossCallParamsEx::CreateFromBuffer) assumes the MSVC layout
++  // and would reject every IPC message as malformed.
++  uint32_t mingw_tail_pad_ = 0;
++#endif
+   DISALLOW_COPY_AND_ASSIGN(CrossCallParams);
+ };
+ 
+@@ -294,8 +302,7 @@
+   DISALLOW_COPY_AND_ASSIGN(ActualCallParams);
+ };
+ 
+-static_assert(sizeof(ActualCallParams<1, 1024>) == 1024, "bad size buffer");
+-static_assert(sizeof(ActualCallParams<2, 1024>) == 1024, "bad size buffer");
++static_assert(sizeof(ActualCallParams<1, 1024>) == 1024, "bad size buffer");static_assert(sizeof(ActualCallParams<2, 1024>) == 1024, "bad size buffer");
+ static_assert(sizeof(ActualCallParams<3, 1024>) == 1024, "bad size buffer");
+ 
+ }  // namespace sandbox
+diff --git a/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.cc b/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.cc
+--- a/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.cc
++++ b/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.cc
+@@ -226,7 +226,11 @@
+   __try {
+     g_nt.memcpy(destination, source, bytes);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
++#if defined(_MSC_VER)
+     ret = GetExceptionCode();
++#else
++    ret = STATUS_ACCESS_VIOLATION;
++#endif
+   }
+   return ret;
+ }
+@@ -286,7 +290,11 @@
+       *off = L'\0';
+     } while (false);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
++#if defined(_MSC_VER)
+     ret = GetExceptionCode();
++#else
++    ret = STATUS_ACCESS_VIOLATION;
++#endif
+   }
+ 
+   if (!NT_SUCCESS(ret) && *full_path)
+@@ -334,7 +342,11 @@
+       ret = STATUS_SUCCESS;
+     } while (false);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
++#if defined(_MSC_VER)
+     ret = GetExceptionCode();
++#else
++    ret = STATUS_ACCESS_VIOLATION;
++#endif
+   }
+ 
+   if (!NT_SUCCESS(ret) && *out_name)
+@@ -734,3 +746,30 @@
+ void __cdecl operator delete(void* memory,
+                              void* buffer,
+                              sandbox::AllocationType type) {}
++
++// Array forms route to the scalar forms above (see sandbox_nt_util.h).
++void* __cdecl operator new[](size_t size,
++                             sandbox::AllocationType type,
++                             void* near_to) {
++  return ::operator new(size, type, near_to);
++}
++
++void __cdecl operator delete[](void* memory, sandbox::AllocationType type) {
++  ::operator delete(memory, type);
++}
++
++void __cdecl operator delete[](void* memory,
++                               sandbox::AllocationType type,
++                               void* near_to) {
++  ::operator delete(memory, type);
++}
++
++void* __cdecl operator new[](size_t size,
++                             void* buffer,
++                             sandbox::AllocationType type) {
++  return buffer;
++}
++
++void __cdecl operator delete[](void* memory,
++                               void* buffer,
++                               sandbox::AllocationType type) {}
+diff --git a/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.h b/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.h
+--- a/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.h
++++ b/src/3rdparty/chromium/sandbox/win/src/sandbox_nt_util.h
+@@ -35,6 +35,24 @@
+                              void* buffer,
+                              sandbox::AllocationType type);
+ 
++// Array forms. Required so clang/MinGW resolve placement
++// `new (NT_ALLOC) T[N]` / `new (NT_PAGE, base) T[N]` to the sandbox NT heap;
++// the CRT's ::operator new[] must not be used inside the early ntdll
++// interceptors (the target's CRT/IAT is not initialized yet).
++void* __cdecl operator new[](size_t size,
++                             sandbox::AllocationType type,
++                             void* near_to = nullptr);
++void __cdecl operator delete[](void* memory, sandbox::AllocationType type);
++void __cdecl operator delete[](void* memory,
++                               sandbox::AllocationType type,
++                               void* near_to);
++void* __cdecl operator new[](size_t size,
++                             void* buffer,
++                             sandbox::AllocationType type);
++void __cdecl operator delete[](void* memory,
++                               void* buffer,
++                               sandbox::AllocationType type);
++
+ // DCHECK_NT is defined to be pretty much an assert at this time because we
+ // don't have logging from the ntdll layer on the child.
+ //
+diff --git a/src/3rdparty/chromium/services/device/generic_sensor/platform_sensor_provider.cc b/src/3rdparty/chromium/services/device/generic_sensor/platform_sensor_provider.cc
+--- a/src/3rdparty/chromium/services/device/generic_sensor/platform_sensor_provider.cc
++++ b/src/3rdparty/chromium/services/device/generic_sensor/platform_sensor_provider.cc
+@@ -27,6 +27,9 @@
+   return std::make_unique<PlatformSensorProviderMac>();
+ #elif defined(OS_ANDROID)
+   return std::make_unique<PlatformSensorProviderAndroid>();
++#elif defined(OS_WIN) && defined(__MINGW32__)
++  // platform_sensor_provider_winrt is not built on mingw.
++  return std::make_unique<PlatformSensorProviderWin>();
+ #elif defined(OS_WIN)
+   if (PlatformSensorProvider::UseWindowsWinrt()) {
+     return std::make_unique<PlatformSensorProviderWinrt>();
+diff --git a/src/3rdparty/chromium/services/device/geolocation/location_arbitrator.cc b/src/3rdparty/chromium/services/device/geolocation/location_arbitrator.cc
+--- a/src/3rdparty/chromium/services/device/geolocation/location_arbitrator.cc
++++ b/src/3rdparty/chromium/services/device/geolocation/location_arbitrator.cc
+@@ -159,7 +159,8 @@
+ 
+ std::unique_ptr<LocationProvider>
+ LocationArbitrator::NewSystemLocationProvider() {
+-#if defined(OS_LINUX) || defined(OS_CHROMEOS) || defined(OS_FUCHSIA)
++#if defined(OS_LINUX) || defined(OS_CHROMEOS) || defined(OS_FUCHSIA) || \
++    defined(__MINGW32__)  // mingw: location_provider_winrt is not built
+   return nullptr;
+ #else
+   return device::NewSystemLocationProvider();
+diff --git a/src/3rdparty/chromium/services/device/hid/hid_service_win.cc b/src/3rdparty/chromium/services/device/hid/hid_service_win.cc
+--- a/src/3rdparty/chromium/services/device/hid/hid_service_win.cc
++++ b/src/3rdparty/chromium/services/device/hid/hid_service_win.cc
+@@ -10,7 +10,9 @@
+ #include <devpkey.h>
+ #include <setupapi.h>
+ #include <stddef.h>
++#if !defined(__MINGW32__)
+ #include <wdmguid.h>
++#endif
+ #include <winioctl.h>
+ 
+ #include <memory>
+diff --git a/src/3rdparty/chromium/services/shape_detection/BUILD.gn b/src/3rdparty/chromium/services/shape_detection/BUILD.gn
+--- a/src/3rdparty/chromium/services/shape_detection/BUILD.gn
++++ b/src/3rdparty/chromium/services/shape_detection/BUILD.gn
+@@ -54,6 +54,14 @@
+       "text_detection_impl_win.cc",
+       "text_detection_impl_win.h",
+     ]
++    if (is_mingw) {
++      # mingw-w64 has no windows.media.ocr.h; use the generic text detector.
++      sources -= [
++        "text_detection_impl_win.cc",
++        "text_detection_impl_win.h",
++      ]
++      sources += [ "text_detection_impl.cc" ]
++    }
+   } else {
+     sources += [
+       "barcode_detection_provider_impl.cc",
+diff --git a/src/3rdparty/chromium/services/shape_detection/detection_utils_win.h b/src/3rdparty/chromium/services/shape_detection/detection_utils_win.h
+--- a/src/3rdparty/chromium/services/shape_detection/detection_utils_win.h
++++ b/src/3rdparty/chromium/services/shape_detection/detection_utils_win.h
+@@ -5,6 +5,7 @@
+ #ifndef SERVICES_SHAPE_DETECTION_DETECTION_UTILS_WIN_H_
+ #define SERVICES_SHAPE_DETECTION_DETECTION_UTILS_WIN_H_
+ 
++#include <windows.graphics.imaging.h>
+ #include <windows.storage.streams.h>
+ #include <wrl/client.h>
+ 
+diff --git a/src/3rdparty/chromium/skia/BUILD.gn b/src/3rdparty/chromium/skia/BUILD.gn
+--- a/src/3rdparty/chromium/skia/BUILD.gn
++++ b/src/3rdparty/chromium/skia/BUILD.gn
+@@ -198,7 +198,9 @@
+       # fairly small size. http://crbug.com/314387
+       "SK_DEFAULT_FONT_CACHE_COUNT_LIMIT=256",
+     ]
++  }
+ 
++  if (is_msvc) {
+     cflags = [
+       "/wd4244",  # conversion from 'type1( __int64)' to 'type2 (unsigned int)'
+       "/wd4267",  # conversion from 'size_t' (64 bit) to 'type'(32 bit).
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc b/src/3rdparty/chromium/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
+--- a/src/3rdparty/chromium/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/platform/widget/input/elastic_overscroll_controller.cc
+@@ -58,7 +58,7 @@
+ std::unique_ptr<ElasticOverscrollController>
+ ElasticOverscrollController::Create(cc::ScrollElasticityHelper* helper) {
+ #if defined(OS_WIN)
+-  return base::FeatureList::IsEnabled(features::kElasticOverscrollWin)
++  return base::FeatureList::IsEnabled(::features::kElasticOverscrollWin)
+              ? std::make_unique<ElasticOverscrollControllerBezier>(helper)
+              : nullptr;
+ #endif
+diff --git a/src/3rdparty/chromium/third_party/boringssl/src/crypto/thread_win.c b/src/3rdparty/chromium/third_party/boringssl/src/crypto/thread_win.c
+--- a/src/3rdparty/chromium/third_party/boringssl/src/crypto/thread_win.c
++++ b/src/3rdparty/chromium/third_party/boringssl/src/crypto/thread_win.c
+@@ -175,7 +175,16 @@
+ // reference to this variable with a linker /INCLUDE:symbol pragma to ensure
+ // that.) If this variable is discarded, the OnThreadExit function will never
+ // be called.
+-#ifdef _WIN64
++#if defined(__MINGW32__)
++
++// MinGW compilers ignore #pragma comment(linker)/const_seg/data_seg, so the
++// variable would land in .rdata and never be called. Place it explicitly;
++// `used` keeps it alive through --gc-sections.
++extern const PIMAGE_TLS_CALLBACK p_thread_callback_boringssl;
++__attribute__((section(".CRT$XLC"), used))
++const PIMAGE_TLS_CALLBACK p_thread_callback_boringssl = thread_local_destructor;
++
++#elif defined(_WIN64)
+ 
+ // .CRT section is merged with .rdata on x64 so it must be constant data.
+ #pragma const_seg(".CRT$XLC")
+diff --git a/src/3rdparty/chromium/third_party/skia/include/private/SkTArray.h b/src/3rdparty/chromium/third_party/skia/include/private/SkTArray.h
+--- a/src/3rdparty/chromium/third_party/skia/include/private/SkTArray.h
++++ b/src/3rdparty/chromium/third_party/skia/include/private/SkTArray.h
+@@ -16,6 +16,7 @@
+ #include "include/private/SkTemplates.h"
+ 
+ #include <string.h>
++#include <algorithm>
+ #include <memory>
+ #include <new>
+ #include <utility>
+diff --git a/src/3rdparty/chromium/third_party/skia/third_party/skcms/src/Transform_inl.h b/src/3rdparty/chromium/third_party/skia/third_party/skcms/src/Transform_inl.h
+--- a/src/3rdparty/chromium/third_party/skia/third_party/skcms/src/Transform_inl.h
++++ b/src/3rdparty/chromium/third_party/skia/third_party/skcms/src/Transform_inl.h
+@@ -159,8 +159,8 @@
+ #elif defined(USING_AVX512F)
+     return (F)_mm512_cvtph_ps((__m256i)half);
+ #elif defined(USING_AVX_F16C)
+-    typedef int16_t __attribute__((vector_size(16))) I16;
+-    return __builtin_ia32_vcvtph2ps256((I16)half);
++    // __builtin_ia32_vcvtph2ps256 was removed from clang; use the intrinsic.
++    return (F)_mm256_cvtph_ps((__m128i)half);
+ #else
+     U32 wide = cast<U32>(half);
+     // A half is 1-5-10 sign-exponent-mantissa, with 15 exponent bias.
+diff --git a/src/3rdparty/chromium/ui/base/ime/init/input_method_factory.cc b/src/3rdparty/chromium/ui/base/ime/init/input_method_factory.cc
+--- a/src/3rdparty/chromium/ui/base/ime/init/input_method_factory.cc
++++ b/src/3rdparty/chromium/ui/base/ime/init/input_method_factory.cc
+@@ -15,7 +15,9 @@
+ 
+ #if defined(OS_WIN)
+ #include "ui/base/ime/win/input_method_win_imm32.h"
++#if !defined(__MINGW32__)
+ #include "ui/base/ime/win/input_method_win_tsf.h"
++#endif
+ #elif defined(OS_APPLE)
+ #include "ui/base/ime/mac/input_method_mac.h"
+ #elif defined(USE_X11) || defined(USE_OZONE)
+@@ -60,10 +62,12 @@
+     return base::WrapUnique(new MockInputMethod(delegate));
+ 
+ #if defined(OS_WIN)
++#if !defined(__MINGW32__)
+   if (base::FeatureList::IsEnabled(features::kTSFImeSupport) &&
+       base::win::GetVersion() > base::win::Version::WIN7) {
+     return std::make_unique<InputMethodWinTSF>(delegate, widget);
+   }
++#endif
+   return std::make_unique<InputMethodWinImm32>(delegate, widget);
+ #elif defined(OS_APPLE)
+   return std::make_unique<InputMethodMac>(delegate);
+diff --git a/src/3rdparty/chromium/ui/base/ime/init/input_method_initializer.cc b/src/3rdparty/chromium/ui/base/ime/init/input_method_initializer.cc
+--- a/src/3rdparty/chromium/ui/base/ime/init/input_method_initializer.cc
++++ b/src/3rdparty/chromium/ui/base/ime/init/input_method_initializer.cc
+@@ -13,7 +13,8 @@
+ #elif defined(USE_AURA) && defined(OS_LINUX)
+ #include "base/check.h"
+ #include "ui/base/ime/linux/fake_input_method_context_factory.h"
+-#elif defined(OS_WIN)
++#elif defined(OS_WIN) && !defined(__MINGW32__)
++// TSF needs ATL, which mingw-w64 does not provide; IMM32 is used instead.
+ #include "ui/base/ime/init/input_method_factory.h"
+ #include "ui/base/ime/win/tsf_bridge.h"
+ #endif
+@@ -32,7 +33,7 @@
+ void InitializeInputMethod() {
+ #if defined(OS_CHROMEOS)
+   IMEBridge::Initialize();
+-#elif defined(OS_WIN)
++#elif defined(OS_WIN) && !defined(__MINGW32__)
+   TSFBridge::Initialize();
+ #endif
+ }
+@@ -40,7 +41,7 @@
+ void ShutdownInputMethod() {
+ #if defined(OS_CHROMEOS)
+   IMEBridge::Shutdown();
+-#elif defined(OS_WIN)
++#elif defined(OS_WIN) && !defined(__MINGW32__)
+   TSFBridge::Shutdown();
+ #endif
+ }
+@@ -59,7 +60,7 @@
+       << "else.";
+   LinuxInputMethodContextFactory::SetInstance(
+       g_linux_input_method_context_factory_for_testing);
+-#elif defined(OS_WIN)
++#elif defined(OS_WIN) && !defined(__MINGW32__)
+   TSFBridge::InitializeForTesting();
+ #endif
+ }
+@@ -75,7 +76,7 @@
+   LinuxInputMethodContextFactory::SetInstance(nullptr);
+   delete g_linux_input_method_context_factory_for_testing;
+   g_linux_input_method_context_factory_for_testing = nullptr;
+-#elif defined(OS_WIN)
++#elif defined(OS_WIN) && !defined(__MINGW32__)
+   TSFBridge::Shutdown();
+ #endif
+ }
+diff --git a/src/3rdparty/chromium/ui/base/ime/win/BUILD.gn b/src/3rdparty/chromium/ui/base/ime/win/BUILD.gn
+--- a/src/3rdparty/chromium/ui/base/ime/win/BUILD.gn
++++ b/src/3rdparty/chromium/ui/base/ime/win/BUILD.gn
+@@ -34,7 +34,24 @@
+     "virtual_keyboard_debounce_timer.cc",
+     "virtual_keyboard_debounce_timer.h",
+   ]
+-  jumbo_excluded_sources = [ "tsf_text_store.cc" ]
++  if (is_mingw) {
++    # TSF needs ATL (CComObjectRootEx in tsf_event_router), which mingw-w64 does
++    # not provide. tsf_input_scope (used by IMM32) is plain Win32 and stays.
++    sources -= [
++      "mock_tsf_bridge.cc",
++      "mock_tsf_bridge.h",
++      "input_method_win_tsf.cc",
++      "input_method_win_tsf.h",
++      "tsf_bridge.cc",
++      "tsf_bridge.h",
++      "tsf_event_router.cc",
++      "tsf_event_router.h",
++      "tsf_text_store.cc",
++      "tsf_text_store.h",
++    ]
++  } else {
++    jumbo_excluded_sources = [ "tsf_text_store.cc" ]
++  }
+ 
+   defines = [ "IS_UI_BASE_IME_WIN_IMPL" ]
+ 
+diff --git a/src/3rdparty/chromium/ui/base/ime/win/tsf_input_scope.cc b/src/3rdparty/chromium/ui/base/ime/win/tsf_input_scope.cc
+--- a/src/3rdparty/chromium/ui/base/ime/win/tsf_input_scope.cc
++++ b/src/3rdparty/chromium/ui/base/ime/win/tsf_input_scope.cc
+@@ -13,6 +13,12 @@
+ #include "base/task/current_thread.h"
+ #include "base/win/windows_version.h"
+ 
++#if defined(__MINGW32__)
++// Declared in mingw-w64's inputscope.h, but not defined in any import lib.
++extern "C" DECLSPEC_SELECTANY const IID IID_ITfInputScope = {
++    0xfde1eaee, 0x6924, 0x4cdf, {0x91, 0xe7, 0xda, 0x38, 0xcf, 0xf5, 0x55, 0x9d}};
++#endif
++
+ namespace ui {
+ namespace tsf_inputscope {
+ namespace {
+diff --git a/src/process/process.pro b/src/process/process.pro
+--- a/src/process/process.pro
++++ b/src/process/process.pro
+@@ -25,7 +25,24 @@
+     isEmpty(NINJA_OBJECTS): error("//sandbox/win:sandbox linking changed, update process.pro")
+     isEmpty(NINJA_ARCHIVES): error("//sandbox/win:sandbox linking changed, update process.pro")
+ 
+-    LIBS_PRIVATE += $$NINJA_LIB_DIRS $$NINJA_LIBS $$NINJA_ARCHIVES $$NINJA_OBJECTS
++    mingw {
++        # The object/archive list exceeds the Windows command line limit:
++        # pass it through response files, as linking.pri does for core.
++        NINJA_OBJECTS = $$eval($$list($$NINJA_OBJECTS))
++        NINJA_ARCHIVES = $$eval($$list($$NINJA_ARCHIVES))
++        RSP_OBJECT_FILE = $$OUT_PWD/$${TARGET}_sandbox_o.rsp
++        for(object, NINJA_OBJECTS): RSP_O_CONTENT += $$object
++        write_file($$RSP_OBJECT_FILE, RSP_O_CONTENT)
++        RSP_ARCHIVE_FILE = $$OUT_PWD/$${TARGET}_sandbox_a.rsp
++        for(archive, NINJA_ARCHIVES): RSP_A_CONTENT += $$archive
++        write_file($$RSP_ARCHIVE_FILE, RSP_A_CONTENT)
++        LIBS_PRIVATE += @$${RSP_OBJECT_FILE} @$${RSP_ARCHIVE_FILE} $$NINJA_LIB_DIRS $$NINJA_LIBS
++        # Match chromium's is_debug=false build, or base/logging.h selects the
++        # BaseInitLoggingImpl_built_without_NDEBUG symbol.
++        CONFIG(release, debug|release): DEFINES += NDEBUG
++    } else {
++        LIBS_PRIVATE += $$NINJA_LIB_DIRS $$NINJA_LIBS $$NINJA_ARCHIVES $$NINJA_OBJECTS
++    }
+     QMAKE_LFLAGS += $$NINJA_LFLAGS
+     POST_TARGETDEPS += $$NINJA_TARGETDEPS
+ 
+diff --git a/src/tools/qwebengine_convert_dict/qwebengine_convert_dict.pro b/src/tools/qwebengine_convert_dict/qwebengine_convert_dict.pro
+--- a/src/tools/qwebengine_convert_dict/qwebengine_convert_dict.pro
++++ b/src/tools/qwebengine_convert_dict/qwebengine_convert_dict.pro
+@@ -25,7 +25,7 @@
+ QMAKE_CXXFLAGS_WARN_ON =
+ 
+ # Disable MSVC2015 warning C4577 ('noexcept' used with no exception handling mode specified)
+-win32: QMAKE_CXXFLAGS_WARN_ON = -wd4577
++msvc: QMAKE_CXXFLAGS_WARN_ON = -wd4577
+ 
+ # Issue with some template compliation, smb smart should look at it
+ win32: DEFINES += NOMINMAX

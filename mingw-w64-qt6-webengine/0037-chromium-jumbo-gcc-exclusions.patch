@@ -1,0 +1,118 @@
+Exclude files that clash when merged into larger jumbo units.
+
+GCC builds use jumbo_file_merge_limit=50 to fit the CI time limit. With
+that many files per unit some sources collide; each is compiled on its
+own instead (jumbo_excluded_sources):
+
+  net                 http/transport_security_persister.cc
+                      kVersionKey also defined in http_server_properties_manager.cc
+  services/network    url_loader.cc
+                      TaskRunner() also defined in resource_scheduler.cc
+  extensions/browser  service_worker/service_worker_task_queue.cc
+                      g_test_observer also defined in message_tracker.cc
+  blink/core          paint/svg_mask_painter.cc
+                      ScopedMaskLuminanceLayer / ToMaskSourceIfSVGMask also
+                      defined in box_painter_base.cc
+  blink/platform      image-encoders/image_encoder.cc
+                      jpeglib.h pulls in <shlwapi.h> on mingw; its StrCat ->
+                      StrCatW macro breaks blink's StrCat() in later files
+  content/browser     renderer_host/render_frame_host_impl.cc
+                      unqualified features:: resolves to content::features
+  v8_compiler         src/compiler/backend/instruction-selector.cc
+                      namespace-scope "using namespace turboshaft" makes
+                      Type/FrameState ambiguous in later files
+                      src/compiler/pipeline.cc
+                      #undefs DECL_PIPELINE_PHASE_CONSTANTS_HELPER, breaking
+                      the turboshaft *-phase.h headers in later files
+
+Verified by building every jumbo object of QtWebEngineCore with GCC 16
+at limit 50. Clang builds (limit 20) only lose those few merges.
+
+--- a/src/3rdparty/chromium/content/browser/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/BUILD.gn
+@@ -2537,7 +2537,9 @@
+     ]
+   }
+ 
+-  jumbo_excluded_sources = []
++  # Unqualified features:: resolves to content::features when merged with
++  # files that open that namespace.
++  jumbo_excluded_sources = [ "renderer_host/render_frame_host_impl.cc" ]
+ 
+   if (enable_bluetooth_emulation) {
+     deps += [
+--- a/src/3rdparty/chromium/extensions/browser/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/browser/BUILD.gn
+@@ -96,6 +96,9 @@
+ jumbo_source_set("browser_sources") {
+   visibility = [ "./*" ]
+ 
++  # g_test_observer also defined in message_tracker.cc
++  jumbo_excluded_sources = [ "service_worker/service_worker_task_queue.cc" ]
++
+   sources = [
+     "activity.cc",
+     "activity.h",
+--- a/src/3rdparty/chromium/net/BUILD.gn
++++ b/src/3rdparty/chromium/net/BUILD.gn
+@@ -165,7 +165,8 @@
+ }
+ 
+ jumbo_component("net") {
+-  jumbo_excluded_sources = []
++  # kVersionKey also defined in http/http_server_properties_manager.cc
++  jumbo_excluded_sources = [ "http/transport_security_persister.cc" ]
+   sources = [
+     "base/address_family.cc",
+     "base/address_family.h",
+--- a/src/3rdparty/chromium/services/network/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/BUILD.gn
+@@ -10,6 +10,8 @@
+ import("//testing/libfuzzer/fuzzer_test.gni")
+ 
+ jumbo_component("network_service") {
++  # TaskRunner() also defined in resource_scheduler/resource_scheduler.cc
++  jumbo_excluded_sources = [ "url_loader.cc" ]
+   sources = [
+     "accept_ch_frame_interceptor.cc",
+     "accept_ch_frame_interceptor.h",
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -459,6 +459,8 @@
+   jumbo_excluded_sources += rebase_path([ "image_loader.cc" ], "", "loader")
+   jumbo_excluded_sources += rebase_path([ "create_window.cc" ], "", "page")
+   jumbo_excluded_sources += rebase_path([ "link_highlight_impl.cc" ], "", "paint")
++  # ScopedMaskLuminanceLayer / ToMaskSourceIfSVGMask also in box_painter_base.cc
++  jumbo_excluded_sources += rebase_path([ "svg_mask_painter.cc" ], "", "paint")
+   jumbo_excluded_sources += rebase_path([ "scroll_animator.cc" ], "", "scroll")
+   jumbo_excluded_sources += rebase_path([ "soft_navigation_heuristics.cc" ], "", "timing")
+   jumbo_excluded_sources += [ "//third_party/blink/renderer/bindings/core/v8/script_decoder.cc" ]
+--- a/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
+@@ -1697,6 +1697,9 @@
+ 
+   jumbo_excluded_sources = [
+     "bindings/parkable_string_manager.cc",
++    # jpeglib.h pulls in <shlwapi.h> on mingw, whose StrCat -> StrCatW macro
++    # breaks blink's StrCat() in every later file of the jumbo unit.
++    "image-encoders/image_encoder.cc",
+     "mediastream/media_stream_audio_source.cc",
+     "mediastream/media_stream_audio_track.cc",
+     "peerconnection/rtc_video_decoder_adapter.cc",
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -5244,8 +5244,14 @@
+ }
+ 
+ v8_compiler_jumbo_excluded_sources = [
++  # namespace-scope "using namespace turboshaft" makes Type/FrameState
++  # ambiguous in later files of the jumbo unit
++  "src/compiler/backend/instruction-selector.cc",
+   "src/compiler/bytecode-analysis.cc",
+   "src/compiler/compilation-dependencies.cc",
++  # #undefs DECL_PIPELINE_PHASE_CONSTANTS_HELPER at its end, which breaks
++  # the turboshaft *-phase.h headers in later files of the jumbo unit
++  "src/compiler/pipeline.cc",
+ ]
+ 
+ if (v8_current_cpu == "x86") {

@@ -1,0 +1,92 @@
+Close socket file descriptors on MinGW-w64 without SEH.
+
+closeOnlyFileDescriptor() protects the socket HANDLE with
+HANDLE_FLAG_PROTECT_FROM_CLOSE so that _close() frees the CRT fd entry
+without closing the socket. MSVC swallows the resulting
+STATUS_HANDLE_NOT_CLOSABLE exception with __try/__except; MinGW has no SEH,
+so the exception reaches the debugger as an unknown signal.
+
+* In close(), duplicate the socket handle first, let _close() close the
+  original, then closesocket() the duplicate: no protected-handle trick.
+* In closeOnlyFileDescriptor(), suppress the CRT invalid parameter handler
+  around _close() instead of using __try/__except.
+
+--- a/folly/net/detail/SocketFileDescriptorMap.cpp
++++ b/folly/net/detail/SocketFileDescriptorMap.cpp
+@@ -18,6 +18,8 @@
+ 
+ #ifdef _WIN32
+ 
++#include <mutex>
++#include <crtdbg.h>
+ #include <shared_mutex>
+ #include <unordered_map>
+ 
+@@ -64,6 +66,20 @@
+   if (!SetHandleInformation(h, protectFlag, protectFlag)) {
+     return -1;
+   }
++#ifdef __MINGW32__
++  // MinGW doesn't support SEH exceptions like MSVC
++  // Set invalid parameter handler to suppress errors
++  auto oldHandler = _set_invalid_parameter_handler(
++      [](const wchar_t*, const wchar_t*, const wchar_t*, 
++         unsigned int, uintptr_t) {});
++  
++  // We expect this to fail, but it closes the FD
++  int c = 0;
++  c = ::_close(fd);
++  
++  // Restore handler
++  _set_invalid_parameter_handler(oldHandler);
++#else
+   int c = 0;
+   __try {
+     // We expect this to fail. It still closes the file descriptor though.
+@@ -77,6 +93,7 @@
+     // We told it to continue execution, so nothing here would
+     // be run anyways.
+   }
++#endif
+   // We're at the core, we don't get the luxery of SCOPE_EXIT because
+   // of circular dependencies.
+   if (!SetHandleInformation(h, protectFlag, handleFlags)) {
+@@ -95,6 +112,38 @@
+     std::unique_lock lock{smap.mutex};
+     smap.map.erase(hand);
+   }
++
++#ifdef __MINGW32__
++  // closeOnlyFileDescriptor uses HANDLE_FLAG_PROTECT_FROM_CLOSE so that _close()
++  // frees the CRT fd entry without closing the underlying socket HANDLE. On MSVC
++  // the resulting STATUS_HANDLE_NOT_CLOSABLE SEH exception is swallowed by
++  // __try/__except. On MinGW there is no SEH support, so the kernel exception
++  // propagates to GDB as an "unknown signal", making debugging impossible.
++  //
++  // Workaround: duplicate the socket handle first so the socket stays alive,
++  // then call _close() normally (it will close the original handle — that is now
++  // safe because the duplicate holds a reference), then closesocket() the dup.
++  // No protected-handle trick, no kernel exception.
++  HANDLE dupHandle = INVALID_HANDLE_VALUE;
++  if (DuplicateHandle(
++          GetCurrentProcess(),
++          reinterpret_cast<HANDLE>(hand),
++          GetCurrentProcess(),
++          &dupHandle,
++          0,
++          FALSE,
++          DUPLICATE_SAME_ACCESS)) {
++    // _close() frees the CRT fd entry and calls CloseHandle on the original
++    // socket HANDLE; the socket object remains alive via dupHandle.
++    ::_close(fd);
++    // closesocket() performs the full Winsock teardown (FIN, buffer flush, …)
++    // and closes dupHandle.
++    return ::closesocket(static_cast<SOCKET>(reinterpret_cast<uintptr_t>(dupHandle)));
++  }
++  // DuplicateHandle failed (shouldn't happen in practice) — fall through to the
++  // generic path, which will trigger the GDB break as before.
++#endif
++
+   auto r = closeOnlyFileDescriptor(fd);
+   if (r != 0) {
+     return r;

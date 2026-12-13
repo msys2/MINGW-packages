@@ -1,0 +1,114 @@
+atomic_shared_ptr fixes for Windows and libc++.
+
+* AtomicSharedPtr.h: the non-hooked fallback (used with libc++ outside
+  Linux) relied on std::atomic_compare_exchange_*(shared_ptr*), which in
+  libc++ only compares ownership, while the standard requires equal stored
+  pointers too. Compare both under the lock libc++ uses for the other
+  shared_ptr atomic functions.
+* AtomicSharedPtr-detail.h: the overflow check summed the use count and a
+  long; long is 32 bits on Windows, so the sum overflowed and the check
+  never fired. Sum in 64 bits.
+--- a/folly/concurrency/AtomicSharedPtr.h
++++ b/folly/concurrency/AtomicSharedPtr.h
+@@ -460,6 +460,59 @@
+     return atomic_exchange_explicit(&rep_, std::move(desired), order);
+   }
+ 
++#if defined(_LIBCPP_VERSION) && _LIBCPP_HAS_THREADS
++  // libc++'s atomic_compare_exchange_* compare ownership only, but the
++  // standard requires the stored pointers to be equal too. Compare both under
++  // the lock libc++ uses for the other shared_ptr atomic functions.
++  bool compare_exchange_weak(
++      std::shared_ptr<T>& expected,
++      std::shared_ptr<T> desired,
++      std::memory_order,
++      std::memory_order) noexcept {
++    return cas_locked(expected, std::move(desired));
++  }
++
++  bool compare_exchange_weak(
++      std::shared_ptr<T>& expected,
++      std::shared_ptr<T> desired,
++      std::memory_order = std::memory_order_seq_cst) noexcept {
++    return cas_locked(expected, std::move(desired));
++  }
++
++  bool compare_exchange_strong(
++      std::shared_ptr<T>& expected,
++      std::shared_ptr<T> desired,
++      std::memory_order,
++      std::memory_order) noexcept {
++    return cas_locked(expected, std::move(desired));
++  }
++
++  bool compare_exchange_strong(
++      std::shared_ptr<T>& expected,
++      std::shared_ptr<T> desired,
++      std::memory_order = std::memory_order_seq_cst) noexcept {
++    return cas_locked(expected, std::move(desired));
++  }
++
++ private:
++  bool cas_locked(
++      std::shared_ptr<T>& expected, std::shared_ptr<T> desired) noexcept {
++    // Destroy the replaced value only after unlocking: its destructor may
++    // run arbitrary code.
++    std::shared_ptr<T> old;
++    auto& m = std::__get_sp_mut(&rep_);
++    m.lock();
++    if (rep_.get() == expected.get() && !rep_.owner_before(expected) &&
++        !expected.owner_before(rep_)) {
++      old = std::exchange(rep_, std::move(desired));
++      m.unlock();
++      return true;
++    }
++    old = std::exchange(expected, rep_);
++    m.unlock();
++    return false;
++  }
++#else
+   bool compare_exchange_weak(
+       std::shared_ptr<T>& expected,
+       std::shared_ptr<T> desired,
+@@ -493,6 +546,7 @@
+     return atomic_compare_exchange_strong_explicit(
+         &rep_, &expected, std::move(desired), order, memory_order_load(order));
+   }
++#endif
+ };
+ 
+ #endif // FOLLY_HAS_ATOMIC_SHARED_PTR_HOOKED
+--- a/folly/concurrency/detail/AtomicSharedPtr-detail.h
++++ b/folly/concurrency/detail/AtomicSharedPtr-detail.h
+@@ -18,6 +18,7 @@
+ 
+ #include <limits.h>
+ #include <atomic>
++#include <cstdint>
+ #include <cstring>
+ #include <memory>
+ #include <string_view>
+@@ -164,8 +165,10 @@
+     counted_base* base, long count) {
+   // Check that we don't exceed the maximum number of atomic_shared_ptrs.
+   // Consider setting EXTERNAL_COUNT lower if this CHECK is hit.
++  // 64-bit sum: long is 32 bits on Windows, where it would overflow.
+   FOLLY_SAFE_CHECK(
+-      base->_M_get_use_count() + count < INT_MAX, "atomic_shared_ptr overflow");
++      std::int64_t{base->_M_get_use_count()} + count < INT_MAX,
++      "atomic_shared_ptr overflow");
+   __gnu_cxx::__atomic_add_dispatch(
+       &(base->*fieldPtr(access_use_count{})), static_cast<int>(count));
+ }
+@@ -422,8 +425,10 @@
+   auto& shared = base->*fieldPtr(access_shared_owners{});
+   // Check that we don't exceed the maximum number of atomic_shared_ptrs.
+   // Consider setting EXTERNAL_COUNT lower if this CHECK is hit.
++  // 64-bit sum: long is 32 bits on Windows, where it would overflow.
+   FOLLY_SAFE_CHECK(
+-      __atomic_load_n(&shared, __ATOMIC_RELAXED) + 1 + count < INT_MAX,
++      std::int64_t{__atomic_load_n(&shared, __ATOMIC_RELAXED)} + 1 + count <
++          INT_MAX,
+       "atomic_shared_ptr overflow");
+   __atomic_add_fetch(&shared, count, __ATOMIC_RELAXED);
+ }

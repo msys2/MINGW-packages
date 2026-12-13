@@ -1,0 +1,226 @@
+Run pthread key destructors after C++ thread_local destructors with
+winpthreads too (MinGW-w64 GCC).
+
+winpthreads runs key destructors when the thread routine returns, before
+the thread's C++ thread_local destructors, which run later from the TLS
+callback on DLL_THREAD_DETACH. glibc has the opposite order and folly relies
+on it: e.g. SingletonThreadLocal's thread_local LocalLifetime destructor
+uses the Tracking object of a folly::ThreadLocal, which was already freed.
+This crashed most threaded tests (executors, futures, hazptr, baton, ...).
+
+Reuse the key implementation 0010 added for the Win32 emulation: move it to
+folly::detail::mingw_tls, and with winpthreads declare pthread_key_create,
+pthread_key_delete, pthread_getspecific and pthread_setspecific in
+namespace folly, so folly's own unqualified calls use it while code outside
+folly keeps the winpthreads functions.
+--- a/folly/portability/PThread.h
++++ b/folly/portability/PThread.h
+@@ -26,6 +26,19 @@
+ #include <sys/thr.h> // @manual
+ #endif
+ 
++#if defined(__MINGW32__)
++namespace folly {
++// winpthreads runs key destructors when the thread routine returns, before
++// the thread's C++ thread_local destructors, but folly::ThreadLocal needs
++// glibc's order (see PThread.cpp). Unqualified calls from within namespace
++// folly find these rather than the winpthreads functions.
++int pthread_key_create(::pthread_key_t* key, void (*destructor)(void*));
++int pthread_key_delete(::pthread_key_t key);
++void* pthread_getspecific(::pthread_key_t key);
++int pthread_setspecific(::pthread_key_t key, const void* value);
++} // namespace folly
++#endif
++
+ #elif !FOLLY_HAVE_PTHREAD
+ 
+ #include <cstdint>
+--- a/folly/portability/PThread.cpp
++++ b/folly/portability/PThread.cpp
+@@ -16,6 +16,23 @@
+ 
+ #include <folly/portability/PThread.h>
+ 
++#if defined(__MINGW32__)
++#include <folly/portability/Windows.h>
++
++namespace folly {
++namespace detail {
++namespace mingw_tls {
++// pthread keys on Win32 TLS whose destructors run after the thread's C++
++// thread_local destructors; defined below.
++int keyCreate(DWORD* key, void (*destructor)(void*));
++int keyDelete(DWORD key);
++void* getSpecific(DWORD key);
++int setSpecific(DWORD key, const void* value);
++} // namespace mingw_tls
++} // namespace detail
++} // namespace folly
++#endif
++
+ #if !FOLLY_HAVE_PTHREAD && defined(_WIN32)
+ #include <errno.h>
+ 
+@@ -642,15 +659,74 @@
+ }
+ 
+ #if defined(__MINGW32__)
++// See folly::detail::mingw_tls below.
++int pthread_key_create(pthread_key_t* key, void (*destructor)(void*)) {
++  return folly::detail::mingw_tls::keyCreate(key, destructor);
++}
++
++int pthread_key_delete(pthread_key_t key) {
++  return folly::detail::mingw_tls::keyDelete(key);
++}
++
++void* pthread_getspecific(pthread_key_t key) {
++  return folly::detail::mingw_tls::getSpecific(key);
++}
++
++int pthread_setspecific(pthread_key_t key, const void* value) {
++  return folly::detail::mingw_tls::setSpecific(key, value);
++}
++#else
++// Key destructors are never run.
++int pthread_key_create(pthread_key_t* key, void (* /* destructor */)(void*)) {
++  DWORD index = TlsAlloc();
++  if (index == TLS_OUT_OF_INDEXES) {
++    return EAGAIN;
++  }
++  *key = index;
++  return 0;
++}
++
++int pthread_key_delete(pthread_key_t key) {
++  return TlsFree(key) ? 0 : EINVAL;
++}
++
++void* pthread_getspecific(pthread_key_t key) {
++  // TlsGetValue clears the last error on success.
++  DWORD lastError = GetLastError();
++  void* value = TlsGetValue(key);
++  SetLastError(lastError);
++  return value;
++}
++
++int pthread_setspecific(pthread_key_t key, const void* value) {
++  return TlsSetValue(key, const_cast<void*>(value)) ? 0 : EINVAL;
++}
++#endif
++} // namespace pthread
++} // namespace portability
++} // namespace folly
++#endif
++
++#if defined(__MINGW32__)
++#include <errno.h>
++
++#include <atomic>
++
++#include <folly/portability/Windows.h>
++
++namespace folly {
++namespace detail {
++namespace mingw_tls {
+ // Key destructors run at thread exit, after the thread's C++ thread_local
+ // destructors, as with glibc; folly::ThreadLocal relies on both. Neither FLS
+ // callbacks nor DLL_THREAD_DETACH give that order: both run before the
+-// thread_local destructors of the MinGW CRT. Instead a thread_local runner,
++// thread_local destructors of the MinGW CRT. winpthreads runs them even
++// earlier, when the thread routine returns. Instead a thread_local runner,
+ // constructed before any other thread_local of this module on the thread,
+ // runs the key destructors when it is destroyed last. A TLS callback
+ // constructs it on DLL_THREAD_ATTACH; threads that predate the module get it
+-// on their first pthread_setspecific(). As with POSIX exit(), no destructors
+-// run while the process shuts down.
++// on their first setSpecific(). As with POSIX exit(), no destructors run
++// while the process shuts down.
+ namespace {
+ // TLS indices are below TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS.
+ constexpr DWORD kMaxTlsIndex = 64 + 1024;
+@@ -718,7 +794,7 @@
+     keyDestructorTlsCallback;
+ } // namespace
+ 
+-int pthread_key_create(pthread_key_t* key, void (*destructor)(void*)) {
++int keyCreate(DWORD* key, void (*destructor)(void*)) {
+   DWORD index = TlsAlloc();
+   if (index == TLS_OUT_OF_INDEXES) {
+     return EAGAIN;
+@@ -737,14 +813,14 @@
+   return 0;
+ }
+ 
+-int pthread_key_delete(pthread_key_t key) {
++int keyDelete(DWORD key) {
+   if (key < kMaxTlsIndex) {
+     keyDestructors[key].store(nullptr, std::memory_order_release);
+   }
+   return TlsFree(key) ? 0 : EINVAL;
+ }
+ 
+-void* pthread_getspecific(pthread_key_t key) {
++void* getSpecific(DWORD key) {
+   // TlsGetValue clears the last error on success.
+   DWORD lastError = GetLastError();
+   void* value = TlsGetValue(key);
+@@ -752,40 +828,37 @@
+   return value;
+ }
+ 
+-int pthread_setspecific(pthread_key_t key, const void* value) {
++int setSpecific(DWORD key, const void* value) {
+   if (value) {
+     ensureKeyDestructorRunner();
+   }
+   return TlsSetValue(key, const_cast<void*>(value)) ? 0 : EINVAL;
+ }
+-#else
+-// Key destructors are never run.
+-int pthread_key_create(pthread_key_t* key, void (* /* destructor */)(void*)) {
+-  DWORD index = TlsAlloc();
+-  if (index == TLS_OUT_OF_INDEXES) {
+-    return EAGAIN;
++} // namespace mingw_tls
++} // namespace detail
++
++#if FOLLY_HAVE_PTHREAD
++// winpthreads: see PThread.h.
++int pthread_key_create(::pthread_key_t* key, void (*destructor)(void*)) {
++  DWORD index = 0;
++  int ret = detail::mingw_tls::keyCreate(&index, destructor);
++  if (ret == 0) {
++    *key = static_cast<::pthread_key_t>(index);
+   }
+-  *key = index;
+-  return 0;
++  return ret;
+ }
+ 
+-int pthread_key_delete(pthread_key_t key) {
+-  return TlsFree(key) ? 0 : EINVAL;
++int pthread_key_delete(::pthread_key_t key) {
++  return detail::mingw_tls::keyDelete(key);
+ }
+ 
+-void* pthread_getspecific(pthread_key_t key) {
+-  // TlsGetValue clears the last error on success.
+-  DWORD lastError = GetLastError();
+-  void* value = TlsGetValue(key);
+-  SetLastError(lastError);
+-  return value;
++void* pthread_getspecific(::pthread_key_t key) {
++  return detail::mingw_tls::getSpecific(key);
+ }
+ 
+-int pthread_setspecific(pthread_key_t key, const void* value) {
+-  return TlsSetValue(key, const_cast<void*>(value)) ? 0 : EINVAL;
++int pthread_setspecific(::pthread_key_t key, const void* value) {
++  return detail::mingw_tls::setSpecific(key, value);
+ }
+ #endif
+-} // namespace pthread
+-} // namespace portability
+ } // namespace folly
+ #endif

@@ -1,0 +1,55 @@
+Do not rely on undefined weak references on MinGW-w64 (PE/COFF).
+
+On ELF an undefined weak reference resolves to null, which folly checks at
+run time. On COFF a weak alias may bind to a non-null garbage address, so
+the null check passes and the call crashes.
+
+* CPortability.h: no FOLLY_ATTR_WEAK_SYMBOLS_COMPILE_TIME on MinGW.
+* Demangle.cpp: [[gnu::weakref("__cxa_demangle")]] crashed in
+  SingletonVault::destroyInstances -> TypeDescriptor::name -> demangle().
+  libc++abi/libstdc++ provide __cxa_demangle on MinGW, so call it directly,
+  and guard against a null result.
+
+--- a/folly/CPortability.h
++++ b/folly/CPortability.h
+@@ -252,7 +252,7 @@
+ #endif
+ 
+ #if defined(__has_attribute)
+-#if __has_attribute(weak)
++#if __has_attribute(weak) && !defined(__MINGW32__)
+ #define FOLLY_ATTR_WEAK_SYMBOLS_COMPILE_TIME __attribute__((__weak__))
+ #else
+ #define FOLLY_ATTR_WEAK_SYMBOLS_COMPILE_TIME
+--- a/folly/Demangle.cpp
++++ b/folly/Demangle.cpp
+@@ -44,7 +44,19 @@
+ //
+ //  prefer using a weakref
+ 
+-#if __has_include(<cxxabi.h>)
++#if defined(_WIN32) && __has_include(<cxxabi.h>)
++
++//  MinGW/PE-COFF: gnu::weakref is unreliable here. On ELF an undefined weak
++//  reference resolves to null, making the runtime check below safe; on COFF
++//  the weak alias may bind to a non-null garbage address, so the null check
++//  passes and the call crashes. libc++abi/libstdc++ provide __cxa_demangle on
++//  MinGW, so bind to it directly with a strong reference instead.
++static char* cxxabi_demangle(
++    char const* name, char* buf, size_t* len, int* status) {
++  return abi::__cxa_demangle(name, buf, len, status);
++}
++
++#elif __has_include(<cxxabi.h>)
+ 
+ [[gnu::weakref("__cxa_demangle")]] static char* cxxabi_demangle(
+     char const*, char*, size_t*, int*);
+@@ -188,7 +200,7 @@
+     size_t len = 0;
+     // malloc() memory for the demangled type name
+     char* demangled = cxxabi_demangle(name, nullptr, &len, &status);
+-    if (status != 0) {
++    if (status != 0 || demangled == nullptr) {
+       return name;
+     }
+     // len is the length of the buffer (including NUL terminator and maybe

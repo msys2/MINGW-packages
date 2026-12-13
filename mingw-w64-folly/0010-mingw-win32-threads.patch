@@ -1,0 +1,252 @@
+Win32 threads on MinGW-w64 clang (FOLLY_MINGW_WIN32_THREADS, see 0001).
+
+libc++ runs std::thread on Win32 threads, so folly can use its own Win32
+pthread emulation as with MSVC. Two things are needed on top of it:
+
+* PThread.cpp: pthread key destructors. The emulation never ran them, so
+  folly::ThreadLocal leaked the data of every exited thread. They have to
+  run after the thread's C++ thread_local destructors, as on glibc: FLS
+  callbacks and DLL_THREAD_DETACH both run before the MinGW CRT's
+  thread_local destructors. A thread_local runner, constructed before any
+  other thread_local of the module (from a TLS callback on DLL_THREAD_ATTACH,
+  or on the first pthread_setspecific()), runs them when it is destroyed
+  last. Newest keys go first, so that an element destructor can still use
+  older ThreadLocals. As with exit(), nothing runs while the process shuts
+  down.
+* Time.cpp: <time.h> always declares clock_gettime() and clock_getres() as
+  inline wrappers around libwinpthread's clock_gettime64()/clock_getres64().
+  Define those with folly's Windows implementation, and keep them out of the
+  DLL exports, so that libfolly.dll does not depend on libwinpthread.
+
+--- a/folly/portability/PThread.cpp
++++ b/folly/portability/PThread.cpp
+@@ -641,6 +641,124 @@
+   return 0;
+ }
+ 
++#if defined(__MINGW32__)
++// Key destructors run at thread exit, after the thread's C++ thread_local
++// destructors, as with glibc; folly::ThreadLocal relies on both. Neither FLS
++// callbacks nor DLL_THREAD_DETACH give that order: both run before the
++// thread_local destructors of the MinGW CRT. Instead a thread_local runner,
++// constructed before any other thread_local of this module on the thread,
++// runs the key destructors when it is destroyed last. A TLS callback
++// constructs it on DLL_THREAD_ATTACH; threads that predate the module get it
++// on their first pthread_setspecific(). As with POSIX exit(), no destructors
++// run while the process shuts down.
++namespace {
++// TLS indices are below TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS.
++constexpr DWORD kMaxTlsIndex = 64 + 1024;
++
++std::atomic<void (*)(void*)> keyDestructors[kMaxTlsIndex];
++std::atomic<DWORD> keyDestructorsEnd{0};
++
++bool processShuttingDown() {
++  using Fn = BOOLEAN(NTAPI*)();
++  static const auto rtlDllShutdownInProgress =
++      reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(
++          GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress")));
++  return rtlDllShutdownInProgress && rtlDllShutdownInProgress();
++}
++
++struct KeyDestructorRunner {
++  KeyDestructorRunner() = default;
++  KeyDestructorRunner(const KeyDestructorRunner&) = delete;
++  KeyDestructorRunner& operator=(const KeyDestructorRunner&) = delete;
++
++  ~KeyDestructorRunner() {
++    if (processShuttingDown()) {
++      return;
++    }
++    // Like PTHREAD_DESTRUCTOR_ITERATIONS: destructors may set values again.
++    // Newest keys first, so that e.g. a ThreadLocal whose element destructor
++    // uses an older ThreadLocal is cleaned up while the older one is alive.
++    for (int round = 0; round < 4; ++round) {
++      bool ranAny = false;
++      auto end = keyDestructorsEnd.load(std::memory_order_acquire);
++      for (DWORD index = end; index-- > 0;) {
++        auto destructor = keyDestructors[index].load(std::memory_order_acquire);
++        if (!destructor) {
++          continue;
++        }
++        void* value = TlsGetValue(index);
++        if (!value) {
++          continue;
++        }
++        TlsSetValue(index, nullptr);
++        destructor(value);
++        ranAny = true;
++      }
++      if (!ranAny) {
++        return;
++      }
++    }
++  }
++};
++
++void ensureKeyDestructorRunner() {
++  static thread_local KeyDestructorRunner runner;
++  (void)runner;
++}
++
++void NTAPI keyDestructorTlsCallback(PVOID, DWORD reason, PVOID) {
++  if (reason == DLL_THREAD_ATTACH) {
++    ensureKeyDestructorRunner();
++  }
++}
++
++// After the CRT's own callbacks (.CRT$XLC/.CRT$XLD), which set up TLS.
++extern "C" __attribute__((section(".CRT$XLY"), used))
++const PIMAGE_TLS_CALLBACK folly_pthread_key_destructor_tls_callback =
++    keyDestructorTlsCallback;
++} // namespace
++
++int pthread_key_create(pthread_key_t* key, void (*destructor)(void*)) {
++  DWORD index = TlsAlloc();
++  if (index == TLS_OUT_OF_INDEXES) {
++    return EAGAIN;
++  }
++  if (index >= kMaxTlsIndex) {
++    TlsFree(index);
++    return EAGAIN;
++  }
++  keyDestructors[index].store(destructor, std::memory_order_release);
++  auto end = keyDestructorsEnd.load(std::memory_order_relaxed);
++  while (end <= index &&
++         !keyDestructorsEnd.compare_exchange_weak(
++             end, index + 1, std::memory_order_acq_rel)) {
++  }
++  *key = index;
++  return 0;
++}
++
++int pthread_key_delete(pthread_key_t key) {
++  if (key < kMaxTlsIndex) {
++    keyDestructors[key].store(nullptr, std::memory_order_release);
++  }
++  return TlsFree(key) ? 0 : EINVAL;
++}
++
++void* pthread_getspecific(pthread_key_t key) {
++  // TlsGetValue clears the last error on success.
++  DWORD lastError = GetLastError();
++  void* value = TlsGetValue(key);
++  SetLastError(lastError);
++  return value;
++}
++
++int pthread_setspecific(pthread_key_t key, const void* value) {
++  if (value) {
++    ensureKeyDestructorRunner();
++  }
++  return TlsSetValue(key, const_cast<void*>(value)) ? 0 : EINVAL;
++}
++#else
+ // Key destructors are never run.
+ int pthread_key_create(pthread_key_t* key, void (* /* destructor */)(void*)) {
+   DWORD index = TlsAlloc();
+@@ -666,6 +784,7 @@
+ int pthread_setspecific(pthread_key_t key, const void* value) {
+   return TlsSetValue(key, const_cast<void*>(value)) ? 0 : EINVAL;
+ }
++#endif
+ } // namespace pthread
+ } // namespace portability
+ } // namespace folly
+--- a/folly/portability/Time.cpp
++++ b/folly/portability/Time.cpp
+@@ -35,7 +35,18 @@
+           .count());
+ }
+ 
+-#if !FOLLY_HAVE_CLOCK_GETTIME || FOLLY_FORCE_CLOCK_GETTIME_DEFINITION
++// MinGW with Win32 threads: <time.h> always declares clock_gettime() and
++// clock_getres() as inline wrappers around libwinpthread's clock_gettime64()
++// and clock_getres64(). Define those here with the Windows implementation
++// below, so that folly does not depend on libwinpthread.
++#if defined(__MINGW32__) && !FOLLY_HAVE_PTHREAD
++#define FOLLY_DETAIL_MINGW_OWN_CLOCK_GETTIME 1
++#else
++#define FOLLY_DETAIL_MINGW_OWN_CLOCK_GETTIME 0
++#endif
++
++#if !FOLLY_HAVE_CLOCK_GETTIME || FOLLY_FORCE_CLOCK_GETTIME_DEFINITION || \
++    FOLLY_DETAIL_MINGW_OWN_CLOCK_GETTIME
+ #if defined(__MACH__) && __MACH__
+ #include <errno.h>
+ #include <mach/mach_init.h> // @manual
+@@ -158,7 +169,14 @@
+   return unsigned_nanos(i.QuadPart * 100);
+ }
+ 
+-extern "C" int clock_getres(clockid_t clock_id, struct timespec* res) {
++#if FOLLY_DETAIL_MINGW_OWN_CLOCK_GETTIME
++#define FOLLY_DETAIL_WIN_CLOCK_FN(name) static int folly_win_##name
++#else
++#define FOLLY_DETAIL_WIN_CLOCK_FN(name) extern "C" int name
++#endif
++
++FOLLY_DETAIL_WIN_CLOCK_FN(clock_getres)(
++    clockid_t clock_id, struct timespec* res) {
+   if (!res) {
+     errno = EFAULT;
+     return -1;
+@@ -200,7 +218,8 @@
+   }
+ }
+ 
+-extern "C" int clock_gettime(clockid_t clock_id, struct timespec* tp) {
++FOLLY_DETAIL_WIN_CLOCK_FN(clock_gettime)(
++    clockid_t clock_id, struct timespec* tp) {
+   if (!tp) {
+     errno = EFAULT;
+     return -1;
+@@ -264,6 +283,48 @@
+       return -1;
+   }
+ }
++
++#if FOLLY_DETAIL_MINGW_OWN_CLOCK_GETTIME
++template <typename Fn, typename TimeSpec>
++static int callWinClock(Fn fn, clockid_t clock_id, TimeSpec* out) {
++  if (!out) {
++    errno = EFAULT;
++    return -1;
++  }
++  timespec ts;
++  int ret = fn(clock_id, &ts);
++  if (ret == 0) {
++    out->tv_sec = decltype(out->tv_sec)(ts.tv_sec);
++    out->tv_nsec = ts.tv_nsec;
++  }
++  return ret;
++}
++
++extern "C" int __cdecl clock_gettime64(
++    clockid_t clock_id, struct _timespec64* tp) {
++  return callWinClock(folly_win_clock_gettime, clock_id, tp);
++}
++extern "C" int __cdecl clock_getres64(
++    clockid_t clock_id, struct _timespec64* res) {
++  return callWinClock(folly_win_clock_getres, clock_id, res);
++}
++extern "C" int __cdecl clock_gettime32(
++    clockid_t clock_id, struct _timespec32* tp) {
++  return callWinClock(folly_win_clock_gettime, clock_id, tp);
++}
++extern "C" int __cdecl clock_getres32(
++    clockid_t clock_id, struct _timespec32* res) {
++  return callWinClock(folly_win_clock_getres, clock_id, res);
++}
++
++// Only for folly's own use: keep them out of the DLL's auto-exports so that
++// users of <time.h> keep getting libwinpthread's.
++__asm__(
++    ".pushsection .drectve,\"yni\"\n\t"
++    ".ascii \" -exclude-symbols:clock_gettime64,clock_getres64,"
++    "clock_gettime32,clock_getres32\"\n\t"
++    ".popsection");
++#endif
+ #else
+ #error No clock_gettime(3) compatibility wrapper available for this platform.
+ #endif

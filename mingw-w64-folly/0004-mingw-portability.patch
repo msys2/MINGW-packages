@@ -1,0 +1,466 @@
+MinGW-w64 portability.
+
+MinGW-w64 already provides many of the POSIX functions, types and macros that
+folly emulates on Windows (strcasecmp, gettimeofday, mkstemp, realpath,
+asctime_r/ctime_r/gmtime_r, nanosleep, lseek64, pid_t, mode_t, S_IS*, ...).
+Restrict those shims to _MSC_VER, take the Windows code paths where MinGW
+matches the Windows SDK (Winsock, in6_addr, strerror_s, fsync, bswap), keep
+MSVC-only constructs (SEH, MSVC exception ABI, _mul128, thread-local invalid
+parameter handler) away from MinGW, enable coroutines with clang, and add
+missing includes.
+
+--- a/folly/BenchmarkUtil.cpp
++++ b/folly/BenchmarkUtil.cpp
+@@ -22,6 +22,7 @@
+ #include <limits>
+ #include <stdexcept>
+ #include <string>
++#include <vector>
+ 
+ #include <fmt/format.h>
+ 
+--- a/folly/FileUtil.cpp
++++ b/folly/FileUtil.cpp
+@@ -94,7 +94,7 @@
+ int fdatasyncNoInt(int fd) {
+ #if defined(__APPLE__)
+   return wrapNoInt(fcntl, fd, F_FULLFSYNC);
+-#elif defined(__FreeBSD__) || defined(_MSC_VER)
++#elif defined(__FreeBSD__) || defined(_WIN32)
+   return wrapNoInt(fsync, fd);
+ #else
+   return wrapNoInt(fdatasync, fd);
+--- a/folly/Portability.h
++++ b/folly/Portability.h
+@@ -728,7 +728,7 @@
+ #if defined(__NVCC__)
+ // For now, NVCC matches other compilers but does not offer coroutines.
+ #define FOLLY_HAS_COROUTINES 0
+-#elif defined(_WIN32) && defined(__clang__) && !defined(LLVM_COROUTINES) && \
++#elif defined(_MSC_VER) && defined(__clang__) && !defined(LLVM_COROUTINES) && \
+     !defined(LLVM_COROUTINES_CPP20)
+ // LLVM and MSVC coroutines are ABI incompatible, so for the MSVC implementation
+ // of <coroutine> on Windows we *don't* have coroutines.
+--- a/folly/String.cpp
++++ b/folly/String.cpp
+@@ -525,7 +525,7 @@
+ 
+   // https://developer.apple.com/library/mac/documentation/Darwin/Reference/ManPages/man3/strerror_r.3.html
+   // http://www.kernel.org/doc/man-pages/online/pages/man3/strerror.3.html
+-#if defined(_WIN32) && (defined(__MINGW32__) || defined(_MSC_VER))
++#if defined(_WIN32)
+   // mingw64 has no strerror_r, but Windows has strerror_s, which C11 added
+   // as well. So maybe we should use this across all platforms (together
+   // with strerrorlen_s). Note strerror_r and _s have swapped args.
+--- a/folly/concurrency/CacheLocality.cpp
++++ b/folly/concurrency/CacheLocality.cpp
+@@ -16,7 +16,7 @@
+ 
+ #include <folly/concurrency/CacheLocality.h>
+ 
+-#ifndef _MSC_VER
++#ifndef _WIN32
+ #define _GNU_SOURCE 1 // for RTLD_NOLOAD
+ #include <dlfcn.h>
+ #endif
+--- a/folly/container/detail/F14Table.h
++++ b/folly/container/detail/F14Table.h
+@@ -352,7 +352,7 @@
+     // was 48 bytes of assembly (even after using the same multiplicand
+     // for both steps) and this one was 27 bytes, for example.
+     auto const kMul = 0xc4ceb9fe1a85ec53ULL;
+-#if defined(_WIN32) && defined(_M_X64)
++#if defined(_WIN32) && defined(_M_X64) && !defined(__MINGW32__)
+     __int64 signedHi;
+     __int64 signedLo = _mul128(
+         static_cast<__int64>(hash), static_cast<__int64>(kMul), &signedHi);
+--- a/folly/detail/IPAddressSource.h
++++ b/folly/detail/IPAddressSource.h
+@@ -244,7 +244,7 @@
+ }
+ 
+ inline size_t fastIpv6ToBufferUnsafe(const in6_addr& in6Addr, char* str) {
+-#ifdef _MSC_VER
++#ifdef _WIN32
+   const uint16_t* bytes = reinterpret_cast<const uint16_t*>(&in6Addr.u.Word);
+ #else
+   const uint16_t* bytes = reinterpret_cast<const uint16_t*>(&in6Addr.s6_addr16);
+@@ -275,7 +275,7 @@
+ // sizeof("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255") bytes.
+ inline size_t fastIpv6CompressedToBufferUnsafe(
+     const in6_addr& in6Addr, char* str) {
+-#ifdef _MSC_VER
++#ifdef _WIN32
+   const uint16_t* raw = reinterpret_cast<const uint16_t*>(&in6Addr.u.Word);
+ #else
+   const uint16_t* raw = reinterpret_cast<const uint16_t*>(&in6Addr.s6_addr16);
+--- a/folly/external/farmhash/farmhash.cpp
++++ b/folly/external/farmhash/farmhash.cpp
+@@ -130,7 +130,7 @@
+ 
+ #if defined(FARMHASH_UNKNOWN_ENDIAN) || !defined(bswap_64)
+ 
+-#ifdef _MSC_VER
++#ifdef _WIN32
+ 
+ #undef bswap_32
+ #undef bswap_64
+--- a/folly/lang/Exception.cpp
++++ b/folly/lang/Exception.cpp
+@@ -285,7 +285,7 @@
+ 
+ #endif // defined(__FreeBSD__)
+ 
+-#if defined(_WIN32)
++#if defined(_MSC_VER)
+ 
+ #if defined(__clang__)
+ struct _s_ThrowInfo; // compiler intrinsic in msvc
+@@ -302,7 +302,7 @@
+ void* __GetExceptionInfo(_E); // builtin
+ #endif
+ 
+-#endif // defined(_WIN32)
++#endif // defined(_MSC_VER)
+ 
+ //  implementations ---
+ 
+@@ -548,7 +548,7 @@
+ 
+ #endif // defined(__FreeBSD__)
+ 
+-#if defined(_WIN32)
++#if defined(_MSC_VER)
+ 
+ template <typename T>
+ static T* win32_decode_pointer(T* ptr) {
+@@ -671,7 +671,7 @@
+   return win32_get_record_sptr(ptr).use_count();
+ }
+ 
+-#endif // defined(_WIN32)
++#endif // defined(_MSC_VER)
+ 
+ } // namespace detail
+ 
+--- a/folly/net/NetOps.h
++++ b/folly/net/NetOps.h
+@@ -26,6 +26,7 @@
+ #if !defined(__wasi__) || defined(__wasilibc_use_wasip2)
+ 
+ #include <cstdint>
++#include <memory>
+ 
+ #include <folly/Portability.h>
+ #include <folly/net/NetworkSocket.h>
+@@ -37,6 +38,9 @@
+ #ifdef _WIN32
+ 
+ #include <WS2tcpip.h> // @manual
++#ifdef __MINGW32__
++#include <mswsock.h>
++#endif
+ 
+ using nfds_t = int;
+ using sa_family_t = ADDRESS_FAMILY;
+--- a/folly/portability/Dirent.cpp
++++ b/folly/portability/Dirent.cpp
+@@ -17,6 +17,7 @@
+ #include <folly/portability/Dirent.h>
+ 
+ #ifdef _WIN32
++#include <errno.h>
+ #include <stdlib.h>
+ #include <string>
+ 
+--- a/folly/portability/Fcntl.h
++++ b/folly/portability/Fcntl.h
+@@ -60,6 +60,9 @@
+ 
+ #ifdef _WIN32
+ #define FOLLY_PORT_WIN32_OPEN_BINARY _O_BINARY
++#ifdef __MINGW32__
++#include <share.h>
++#endif
+ #else
+ #define FOLLY_PORT_WIN32_OPEN_BINARY 0
+ #endif
+--- a/folly/portability/Sockets.cpp
++++ b/folly/portability/Sockets.cpp
+@@ -16,7 +16,7 @@
+ 
+ #include <folly/portability/Sockets.h>
+ 
+-#ifdef _MSC_VER
++#ifdef _WIN32
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+--- a/folly/portability/Stdlib.cpp
++++ b/folly/portability/Stdlib.cpp
+@@ -29,6 +29,8 @@
+ namespace folly {
+ namespace portability {
+ namespace stdlib {
++
++#ifdef _MSC_VER
+ char* mktemp(char* tn) {
+   return _mktemp(tn);
+ }
+@@ -76,6 +78,7 @@
+   // I sure hope the caller gave us _MAX_PATH space in the buffer....
+   return _fullpath(resolved_path, path, _MAX_PATH);
+ }
++#endif
+ 
+ int setenv(const char* name, const char* value, int overwrite) {
+   if (overwrite == 0 && getenv(name) != nullptr) {
+@@ -165,7 +168,7 @@
+     }
+   }
+ 
+-  for (auto s : data) {
++  for (const auto& s : data) {
+     if (unsetenv(s.c_str()) != 0)
+       return -1;
+   }
+--- a/folly/portability/Stdlib.h
++++ b/folly/portability/Stdlib.h
+@@ -62,9 +62,11 @@
+ #endif
+ 
+ #ifdef _WIN32
++#ifdef _MSC_VER
+ char* mkdtemp(char* tn);
+ int mkstemp(char* tn);
+ char* realpath(const char* path, char* resolved_path);
++#endif
+ int setenv(const char* name, const char* value, int overwrite);
+ int unsetenv(const char* name);
+ #endif
+--- a/folly/portability/String.cpp
++++ b/folly/portability/String.cpp
+@@ -38,6 +38,7 @@
+   memset(s, 0, n);
+ }
+ 
++#ifdef _MSC_VER
+ int strcasecmp(const char* a, const char* b) {
+   return _stricmp(a, b);
+ }
+@@ -45,6 +46,7 @@
+ int strncasecmp(const char* a, const char* b, size_t c) {
+   return _strnicmp(a, b, c);
+ }
++#endif
+ 
+ char* strtok_r(char* str, char const* delim, char** ctx) {
+   return strtok_s(str, delim, ctx);
+--- a/folly/portability/String.h
++++ b/folly/portability/String.h
+@@ -32,8 +32,10 @@
+ #ifdef _WIN32
+ extern "C" {
+ void bzero(void* s, size_t n);
++#ifdef _MSC_VER
+ int strcasecmp(const char* a, const char* b);
+ int strncasecmp(const char* a, const char* b, size_t c);
++#endif
+ char* strtok_r(char* str, char const* delim, char** ctx);
+ }
+ #endif
+--- a/folly/portability/SysStat.h
++++ b/folly/portability/SysStat.h
+@@ -23,6 +23,7 @@
+ #ifdef _WIN32
+ #include <folly/portability/SysTypes.h>
+ 
++#ifdef _MSC_VER
+ // Windows gives weird names to these.
+ #define S_IXUSR 0
+ #define S_IWUSR _S_IWRITE
+@@ -40,6 +41,7 @@
+ 
+ #define S_ISDIR(mode) (((mode) & (_S_IFDIR)) == (_S_IFDIR) ? 1 : 0)
+ #define S_ISREG(mode) (((mode) & (_S_IFREG)) == (_S_IFREG) ? 1 : 0)
++#endif
+ 
+ // This isn't defined anywhere, so give a sane value.
+ #define MAXSYMLINKS 255
+--- a/folly/portability/SysTime.cpp
++++ b/folly/portability/SysTime.cpp
+@@ -21,6 +21,8 @@
+ #include <cstdint>
+ 
+ extern "C" {
++
++#ifdef _MSC_VER
+ int gettimeofday(timeval* tv, folly_port_struct_timezone*) {
+   constexpr auto posixWinFtOffset = 116444736000000000ULL;
+ 
+@@ -39,6 +41,7 @@
+ 
+   return 0;
+ }
++#endif
+ 
+ void timeradd(timeval* a, timeval* b, timeval* res) {
+   res->tv_sec = a->tv_sec + b->tv_sec;
+--- a/folly/portability/SysTime.h
++++ b/folly/portability/SysTime.h
+@@ -42,7 +42,9 @@
+ // a global field that contains information on the current timezone.
+ // As such "timezone" is not a good name to use inside of C/C++ code on
+ // Windows.  Instead users should use folly_port_struct_timezone instead.
++#ifdef _MSC_VER
+ int gettimeofday(timeval* tv, folly_port_struct_timezone*);
++#endif
+ void timeradd(timeval* a, timeval* b, timeval* res);
+ void timersub(timeval* a, timeval* b, timeval* res);
+ }
+--- a/folly/portability/SysTypes.h
++++ b/folly/portability/SysTypes.h
+@@ -25,7 +25,9 @@
+ // This is a massive pain to have be an `int` due to the pthread implementation
+ // we support, but it's far more compatible with the rest of the windows world
+ // as an `int` than it would be as a `void*`
++#ifdef _MSC_VER
+ using pid_t = int;
++#endif
+ 
+ using uid_t = int;
+ using gid_t = int;
+@@ -41,7 +43,10 @@
+ #define HAVE_MODE_T 1
+ // The Windows headers don't define this anywhere, nor do any of the libs
+ // that Folly depends on, so define it here.
++#ifndef _MODE_T_
+ using mode_t = unsigned int;
+ #endif
+ 
+ #endif
++
++#endif
+--- a/folly/portability/Time.cpp
++++ b/folly/portability/Time.cpp
+@@ -276,6 +276,8 @@
+ #include <folly/portability/Windows.h>
+ 
+ extern "C" {
++
++#ifdef _MSC_VER
+ char* asctime_r(const tm* tm, char* buf) {
+   char tmpBuf[64];
+   if (asctime_s(tmpBuf, tm)) {
+@@ -301,13 +303,6 @@
+   return nullptr;
+ }
+ 
+-tm* localtime_r(const time_t* t, tm* o) {
+-  if (!localtime_s(o, t)) {
+-    return o;
+-  }
+-  return nullptr;
+-}
+-
+ int nanosleep(const struct timespec* request, struct timespec* remain) {
+   Sleep((DWORD)((request->tv_sec * 1000) + (request->tv_nsec / 1000000)));
+   if (remain != nullptr) {
+@@ -316,6 +311,14 @@
+   }
+   return 0;
+ }
++#endif
++
++tm* localtime_r(const time_t* t, tm* o) {
++  if (!localtime_s(o, t)) {
++    return o;
++  }
++  return nullptr;
++}
+ 
+ char* strptime(
+     const char* __restrict s,
+--- a/folly/portability/Time.h
++++ b/folly/portability/Time.h
+@@ -59,11 +59,13 @@
+ #define TM_YEAR_BASE (1900)
+ 
+ extern "C" {
++#ifdef _MSC_VER
+ char* asctime_r(const tm* tm, char* buf);
+ char* ctime_r(const time_t* t, char* buf);
+ tm* gmtime_r(const time_t* t, tm* res);
+-tm* localtime_r(const time_t* t, tm* o);
+ int nanosleep(const struct timespec* request, struct timespec* remain);
++#endif
++tm* localtime_r(const time_t* t, tm* o);
+ char* strptime(
+     const char* __restrict buf,
+     const char* __restrict fmt,
+--- a/folly/portability/Unistd.cpp
++++ b/folly/portability/Unistd.cpp
+@@ -254,9 +254,11 @@
+   return _locking(fd, cmd, len);
+ }
+ 
++#ifdef _MSC_VER
+ off64_t lseek64(int fh, off64_t off, int orig) {
+   return _lseeki64(fh, static_cast<int64_t>(off), orig);
+ }
++#endif
+ 
+ ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+   const bool is64Bit = false;
+--- a/folly/portability/Unistd.h
++++ b/folly/portability/Unistd.h
+@@ -60,7 +60,7 @@
+ // Windows is weird and doesn't actually defined these
+ // for the parameters to access, so we have to do it ourselves -_-...
+ #define F_OK 0
+-#define X_OK F_OK
++#define X_OK 1
+ #define W_OK 2
+ #define R_OK 4
+ #define RW_OK 6
+@@ -78,7 +78,9 @@
+ pid_t getppid();
+ int getuid();
+ int lockf(int fd, int cmd, off_t len);
++#ifdef _MSC_VER
+ off64_t lseek64(int fh, off64_t off, int orig);
++#endif
+ ssize_t pread(int fd, void* buf, size_t count, off_t offset);
+ ssize_t pread64(int fd, void* buf, size_t count, off64_t offset);
+ ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset);
+--- a/folly/result/detail/rich_exception_ptr_storage.h
++++ b/folly/result/detail/rich_exception_ptr_storage.h
+@@ -55,7 +55,7 @@
+     static_assert(sizeof(std::exception_ptr) % sizeof(uintptr_t) == 0);
+     static constexpr size_t detail_num_ptrs_in_exception_ptr =
+         sizeof(std::exception_ptr) / sizeof(uintptr_t);
+-#if defined(_WIN32)
++#if defined(_WIN32) && !defined(__MINGW32__)
+     static_assert(detail_num_ptrs_in_exception_ptr == 2);
+ #else
+     static_assert(detail_num_ptrs_in_exception_ptr == 1);
+--- a/folly/testing/TestUtil.cpp
++++ b/folly/testing/TestUtil.cpp
+@@ -168,7 +168,7 @@
+ namespace detail {
+ 
+ SavedState disableInvalidParameters() {
+-#ifdef _WIN32
++#ifdef _MSC_VER
+   SavedState ret;
+   ret.previousThreadLocalHandler = _set_thread_local_invalid_parameter_handler(
+       [](const wchar_t*,
+@@ -183,7 +183,7 @@
+ #endif
+ }
+ 
+-#ifdef _WIN32
++#ifdef _MSC_VER
+ void enableInvalidParameters(SavedState state) {
+   _set_thread_local_invalid_parameter_handler(
+       (_invalid_parameter_handler)state.previousThreadLocalHandler);
