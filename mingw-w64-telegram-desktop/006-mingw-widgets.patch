@@ -58,7 +58,7 @@
  add_library(lib_widget_sandbox_platform STATIC)
 --- a/Telegram/cmake/telegram_widget_helper.cmake
 +++ b/Telegram/cmake/telegram_widget_helper.cmake
-@@ -86,6 +86,12 @@
+@@ -86,6 +86,15 @@
          $<$<CONFIG:Debug>:ws2_32>
          delayimp
      )
@@ -67,11 +67,14 @@
 +        # Unstripped symbols break the eight-byte image alignment the identity digest needs.
 +        # The sandboxed helper cannot load the toolchain runtime DLLs from the prefix.
 +        target_link_options(TelegramWidgetHelper PRIVATE -s -static)
++        # Binds bcrypt.dll and userenv.dll on first call, as /DELAYLOAD does.
++        target_sources(TelegramWidgetHelper PRIVATE
++            ${src_loc}/_other/widget_helper_win_mingw_imports.cpp)
 +    else()
      target_link_options(TelegramWidgetHelper
      PRIVATE
          # GUI image with main(): a console one would start a conhost.exe the job forbids.
-@@ -100,7 +106,8 @@
+@@ -100,7 +109,8 @@
      else()
          target_link_options(TelegramWidgetHelper PRIVATE /DELAYLOAD:bcryptprimitives.dll)
      endif()
@@ -81,7 +84,7 @@
          target_link_options(TelegramWidgetHelper PRIVATE /SUBSYSTEM:WINDOWS,6.01)
      endif()
      if (MSVC)
-@@ -121,6 +128,12 @@
+@@ -121,6 +131,12 @@
      add_dependencies(Telegram TelegramWidgetHelper)
  
      generate_widget_helper_identity(Telegram TelegramWidgetHelper authenticode)
@@ -208,3 +211,82 @@
  #include <bcrypt.h>
  #include <delayimp.h>
  #include <winternl.h>
+--- /dev/null
++++ b/Telegram/SourceFiles/_other/widget_helper_win_mingw_imports.cpp
+@@ -0,0 +1,76 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++// MinGW linkers have no /DELAYLOAD. The LPAC primary token cannot open
++// non-KnownDLLs, so these imports bind on first call, while the main thread
++// still impersonates the initial token, as MSVC's delay loads do.
++#include <windows.h>
++
++namespace {
++
++using GenerateRandom = LONG(WINAPI*)(PVOID, PUCHAR, ULONG, ULONG);
++using ProfileDirectory = BOOL(WINAPI*)(HANDLE, LPWSTR, LPDWORD);
++
++constexpr auto kDllNotFound = LONG(0xC0000135);
++
++FARPROC Bind(void *volatile *slot, const wchar_t *dll, const char *name) {
++	if (const auto bound = *slot) {
++		return reinterpret_cast<FARPROC>(bound);
++	}
++	const auto module = LoadLibraryExW(
++		dll,
++		nullptr,
++		LOAD_LIBRARY_SEARCH_SYSTEM32);
++	const auto result = module ? GetProcAddress(module, name) : nullptr;
++	if (result) {
++		InterlockedExchangePointer(
++			const_cast<void**>(slot),
++			reinterpret_cast<void*>(result));
++	}
++	return result;
++}
++
++void *volatile GenerateRandomSlot = nullptr;
++void *volatile ProfileDirectorySlot = nullptr;
++
++} // namespace
++
++extern "C" {
++
++LONG WINAPI BCryptGenRandom(
++		PVOID algorithm,
++		PUCHAR buffer,
++		ULONG size,
++		ULONG flags) {
++	const auto bound = reinterpret_cast<GenerateRandom>(Bind(
++		&GenerateRandomSlot,
++		L"bcrypt.dll",
++		"BCryptGenRandom"));
++	return bound ? bound(algorithm, buffer, size, flags) : kDllNotFound;
++}
++
++BOOL WINAPI GetUserProfileDirectoryW(
++		HANDLE token,
++		LPWSTR directory,
++		LPDWORD size) {
++	const auto bound = reinterpret_cast<ProfileDirectory>(Bind(
++		&ProfileDirectorySlot,
++		L"userenv.dll",
++		"GetUserProfileDirectoryW"));
++	if (!bound) {
++		SetLastError(ERROR_MOD_NOT_FOUND);
++		return FALSE;
++	}
++	return bound(token, directory, size);
++}
++
++// Code compiled against the SDK headers calls through these pointers.
++// Plain function pointers keep them constant-initialized.
++GenerateRandom __imp_BCryptGenRandom = BCryptGenRandom;
++ProfileDirectory __imp_GetUserProfileDirectoryW = GetUserProfileDirectoryW;
++
++} // extern "C"
