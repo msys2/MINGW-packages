@@ -1,31 +1,38 @@
-# GCC makefile for WinSparkle
+# GCC/Clang makefile for WinSparkle
 # Copyright (C) 2015, 2016 Renato Silva
 # This file is licensed under the same terms as WinSparkle
+
+WX_CONFIG ?= wx-config-3.4
+
+CXXFLAGS ?= -O2 -pipe
+CFLAGS ?= -O2 -pipe
+BASE_FLAGS = -mthreads -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE \
+             -I../include -I../3rdparty/ed25519/src
+WX_CXXFLAGS := $(shell $(WX_CONFIG) --cflags)
+
+CXX_SOURCES := $(filter-out winsparkle-tool.cpp, $(wildcard *.cpp))
+C_SOURCES   := $(wildcard ../3rdparty/ed25519/src/*.c)
+OBJECTS     := $(CXX_SOURCES:.cpp=.o) $(notdir $(C_SOURCES:.c=.o))
 
 all: static dll
 
 translations:
-	@for file in ../translations/*.po; do\
+	@for file in ../translations/*.po; do \
 		msgfmt $$file -o "$${file/%po/mo}"; \
 	done
 	windres ../translations/translations.rc -O coff -o translations.res
 
-objects:
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE appcast.cpp          -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE appcontroller.cpp    -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE dll_api.cpp          -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE dllmain.cpp          -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE download.cpp         -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE error.cpp            -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE settings.cpp         -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE signatureverifier.cpp -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE threads.cpp          -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE updatechecker.cpp    -I../include
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE ui.cpp               -I../include $(shell wx-config-3.2 --cflags)
-	$(CC) -std=c++11 -c -mthreads -D_WIN32_WINNT=0x600 -DUNICODE -D_UNICODE -DBUILDING_WIN_SPARKLE updatedownloader.cpp -I../include $(shell wx-config-3.2 --cflags)
+%.o: %.cpp
+	$(CXX) -std=c++17 $(CXXFLAGS) $(BASE_FLAGS) $(WX_CXXFLAGS) -c $< -o $@
 
-static: objects
-	ar rcs libwinsparkle.a *.o
+%.o: ../3rdparty/ed25519/src/%.c
+	$(CC) $(CFLAGS) $(BASE_FLAGS) -c $< -o $@
 
-dll: objects translations
-	$(CC) -shared -mthreads -o libwinsparkle.dll *.o translations.res -Wl,--out-implib,libwinsparkle.dll.a -lstdc++ $(shell wx-config-3.2 --libs core) -lexpat -lcrypto -lssl -lcrypt32 -lwininet -lversion -lole32 -loleaut32 -lrpcrt4 -luuid
+static: $(OBJECTS)
+	ar rcs libwinsparkle.a $(OBJECTS)
+
+dll: $(OBJECTS) translations
+	$(CXX) -shared -mthreads -o libwinsparkle.dll $(OBJECTS) translations.res \
+		-Wl,--out-implib,libwinsparkle.dll.a \
+		$(shell $(WX_CONFIG) --libs core,webview) \
+		-lexpat -lcrypto -lssl -lcrypt32 -lwininet -lversion -lshlwapi -lcomctl32 -lole32 -loleaut32 -lrpcrt4 -luuid
