@@ -1,0 +1,287 @@
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -28,7 +28,16 @@
+ 
+ #include <errno.h>
+ #include <mutex>
++#if OS(WINDOWS) && PLATFORM(GTK)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <algorithm>
++#include <cstring>
++#else
+ #include <sys/mman.h>
++#endif
+ #include <wtf/Assertions.h>
+ #include <wtf/DataLog.h>
+ #include <wtf/MathExtras.h>
+@@ -74,6 +80,28 @@
+ 
+ void* OSAllocator::tryReserveAndCommitImpl(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd, bool uncommitted)
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++    UNUSED_PARAM(usage);
++    UNUSED_PARAM(jitCageEnabled);
++    size_t guardSize = numGuardPagesToAddOnEachEnd * pageSize();
++    size_t allocationSize = bytes + 2 * guardSize;
++    if (address && guardSize)
++        address = static_cast<uint8_t*>(address) - guardSize;
++    void* base = VirtualAlloc(address, allocationSize, MEM_RESERVE, PAGE_NOACCESS);
++    if (!base)
++        return nullptr;
++    void* result = static_cast<uint8_t*>(base) + guardSize;
++    if (!uncommitted) {
++        DWORD protection = executable ? (writable ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (writable ? PAGE_READWRITE : PAGE_READONLY);
++        if (!VirtualAlloc(result, bytes, MEM_COMMIT, protection)) {
++            VirtualFree(base, 0, MEM_RELEASE);
++            return nullptr;
++        }
++    }
++    return result;
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++#else
+     // All POSIX reservations start out logically committed.
+     int protection = PROT_READ;
+     if (writable)
+@@ -130,10 +156,14 @@
+     // Since we're only interested in the starting address, we don't have to specify the actual end of the
+     // subspan to exclude the trailing guard pages.
+     return result.leakSpan().subspan(guardSize).data();
++#endif
+ }
+ 
+ void* OSAllocator::tryReserveUncommitted(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++    return tryReserveAndCommitImpl(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd, true);
++#else
+ #if OS(LINUX) || OS(HAIKU)
+     UNUSED_PARAM(usage);
+     void* result = tryReserveAndCommitImpl(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd, /* uncommitted */ true);
+@@ -150,6 +180,7 @@
+ 
+ #endif // not OS(LINUX) || OS(HAIKU)
+     return result;
++#endif
+ }
+ 
+ void* OSAllocator::reserveUncommitted(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+@@ -163,7 +194,25 @@
+ {
+     ASSERT(hasOneBitSet(alignment) && alignment >= pageSize());
+ 
+-#if PLATFORM(MAC) || USE(APPLE_INTERNAL_SDK)
++#if OS(WINDOWS) && PLATFORM(GTK)
++    UNUSED_PARAM(usage);
++    UNUSED_PARAM(writable);
++    UNUSED_PARAM(executable);
++    UNUSED_PARAM(jitCageEnabled);
++    ASSERT_UNUSED(numGuardPagesToAddOnEachEnd, !numGuardPagesToAddOnEachEnd);
++    SYSTEM_INFO systemInfo;
++    GetSystemInfo(&systemInfo);
++    size_t allocationGranularity = systemInfo.dwAllocationGranularity;
++    size_t requiredAlignment = std::max(alignment, allocationGranularity);
++    size_t allocationSize = bytes + requiredAlignment;
++    void* initial = VirtualAlloc(address, allocationSize, MEM_RESERVE, PAGE_NOACCESS);
++    if (!initial)
++        return nullptr;
++    uintptr_t alignedAddress = roundUpToMultipleOf(requiredAlignment, reinterpret_cast<uintptr_t>(initial));
++    VirtualFree(initial, 0, MEM_RELEASE);
++    void* aligned = reinterpret_cast<void*>(alignedAddress);
++    return VirtualAlloc(aligned, bytes, MEM_RESERVE, PAGE_NOACCESS) == aligned ? aligned : nullptr;
++#elif PLATFORM(MAC) || USE(APPLE_INTERNAL_SDK)
+     ASSERT_UNUSED(numGuardPagesToAddOnEachEnd, !numGuardPagesToAddOnEachEnd);
+     ASSERT_UNUSED(jitCageEnabled, !jitCageEnabled); // Not supported for mach API.
+     vm_prot_t protections = VM_PROT_READ;
+@@ -241,7 +290,10 @@
+ 
+ void OSAllocator::commit(void* address, size_t bytes, bool writable, bool executable)
+ {
+-#if OS(LINUX) || OS(HAIKU) || OS(QNX)
++#if OS(WINDOWS) && PLATFORM(GTK)
++    DWORD protection = executable ? (writable ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ) : (writable ? PAGE_READWRITE : PAGE_READONLY);
++    RELEASE_ASSERT(VirtualAlloc(address, bytes, MEM_COMMIT, protection));
++#elif OS(LINUX) || OS(HAIKU) || OS(QNX)
+     UNUSED_PARAM(writable);
+     UNUSED_PARAM(executable);
+     while (madvise(address, bytes, MADV_WILLNEED) == -1 && errno == EAGAIN) { }
+@@ -260,7 +312,9 @@
+ 
+ void OSAllocator::decommit(void* address, size_t bytes)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(WINDOWS) && PLATFORM(GTK)
++    RELEASE_ASSERT(VirtualFree(address, bytes, MEM_DECOMMIT));
++#elif OS(LINUX) || OS(HAIKU)
+     while (madvise(address, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #elif HAVE(MADV_FREE_REUSE)
+     while (madvise(address, bytes, MADV_FREE_REUSABLE) == -1 && errno == EAGAIN) { }
+@@ -276,7 +330,10 @@
+ 
+ void OSAllocator::hintMemoryNotNeededSoon(void* address, size_t bytes)
+ {
+-#if HAVE(MADV_DONTNEED)
++#if OS(WINDOWS) && PLATFORM(GTK)
++    UNUSED_PARAM(address);
++    UNUSED_PARAM(bytes);
++#elif HAVE(MADV_DONTNEED)
+     while (madvise(address, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #else
+     UNUSED_PARAM(address);
+@@ -286,6 +343,15 @@
+ 
+ void OSAllocator::releaseDecommitted(void* address, size_t bytes, unsigned numberOfGuardPagesOnEachEnd = 0)
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++    UNUSED_PARAM(bytes);
++    void* base = address;
++    if (numberOfGuardPagesOnEachEnd)
++        base = static_cast<uint8_t*>(base) - numberOfGuardPagesOnEachEnd * pageSize();
++    RELEASE_ASSERT(VirtualFree(base, 0, MEM_RELEASE));
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++#else
+     void* base = address;
+     size_t size = bytes;
+     if (numberOfGuardPagesOnEachEnd) {
+@@ -297,10 +361,17 @@
+     int result = munmap(base, size);
+     if (result == -1)
+         CRASH();
++#endif
+ }
+ 
+ bool OSAllocator::tryProtect(void* address, size_t bytes, bool readable, bool writable)
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++    DWORD protection = !readable ? PAGE_NOACCESS : (writable ? PAGE_READWRITE : PAGE_READONLY);
++    if (!VirtualProtect(address, bytes, protection, nullptr))
++        return false;
++    return true;
++#else
+     int protection = 0;
+     if (readable) {
+         if (writable)
+@@ -312,6 +383,7 @@
+         protection = PROT_NONE;
+     }
+     return !mprotect(address, bytes, protection);
++#endif
+ }
+ 
+ void OSAllocator::protect(void* address, size_t bytes, bool readable, bool writable)
+@@ -327,7 +399,11 @@
+     ASSERT(isPageAligned(base));
+     ASSERT(isPageAligned(size));
+ 
+-#if defined(MADV_ZERO) && OS(DARWIN)
++#if OS(WINDOWS) && PLATFORM(GTK)
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
++    std::memset(base, 0, size);
++WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
++#elif defined(MADV_ZERO) && OS(DARWIN)
+     static std::once_flag onceKey;
+     static bool madvZeroSupported = false;
+     std::call_once(onceKey,
+@@ -354,7 +428,7 @@
+ #if OS(LINUX)
+     int result = madvise(base, size, MADV_DONTNEED);
+     RELEASE_ASSERT(!result);
+-#else
++#elif !OS(WINDOWS) || !PLATFORM(GTK)
+     void* result = mmap(base, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+     RELEASE_ASSERT(result != MAP_FAILED);
+ #endif
+--- a/Source/WTF/wtf/posix/FileSystemPOSIX.cpp
++++ b/Source/WTF/wtf/posix/FileSystemPOSIX.cpp
+@@ -31,9 +31,18 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#if OS(WINDOWS) && PLATFORM(GTK) && !defined(O_CLOEXEC)
++#if defined(O_NOINHERIT)
++#define O_CLOEXEC O_NOINHERIT
++#else
++#define O_CLOEXEC 0
++#endif
++#endif
+ #include <stdio.h>
+ #include <sys/stat.h>
++#if !OS(WINDOWS) || !PLATFORM(GTK)
+ #include <sys/statvfs.h>
++#endif
+ #include <unistd.h>
+ #include <wtf/FileHandle.h>
+ #include <wtf/SafeStrerror.h>
+@@ -127,11 +136,16 @@
+ 
+ std::optional<uint32_t> volumeFileBlockSize(const String& path)
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++    UNUSED_PARAM(path);
++    return std::nullopt;
++#else
+     struct statvfs fileStat;
+     if (!statvfs(fileSystemRepresentation(path).data(), &fileStat))
+         return fileStat.f_frsize;
+ 
+     return std::nullopt;
++#endif
+ }
+ 
+ #if !USE(CF)
+@@ -188,11 +202,26 @@
+     snprintf(buffer.mutableSpan().data(), length, "%s/%s-XXXXXX", directory, prefixUTF8.data());
+     IGNORE_CLANG_WARNINGS_END
+ 
++#if USE(GLIB)
++    // GLib provides a portable, race-safe temporary-file implementation on Windows.
++    gchar* temporaryFilePath = nullptr;
++    GError* error = nullptr;
++    int descriptor = g_file_open_tmp(buffer.mutableSpan().data(), &temporaryFilePath, &error);
++    if (error)
++        g_error_free(error);
++    if (descriptor == -1)
++        return { String(), FileHandle() };
++
++    String path = String::fromUTF8(temporaryFilePath);
++    g_free(temporaryFilePath);
++    return { WTF::move(path), FileHandle::adopt(descriptor) };
++#else
+     auto handle = FileHandle::adopt(mkostemp(buffer.mutableSpan().data(), O_CLOEXEC));
+     if (!handle)
+         return { String(), FileHandle() };
+ 
+     return { String::fromUTF8(buffer.span().data()), WTF::move(handle) };
++#endif
+ }
+ #endif // !PLATFORM(COCOA)
+
+--- a/Source/WTF/wtf/text/unix/TextBreakIteratorInternalICUUnix.cpp
++++ b/Source/WTF/wtf/text/unix/TextBreakIteratorInternalICUUnix.cpp
+@@ -26,14 +26,22 @@
+ 
+ const char* currentSearchLocaleID()
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++    if (auto* localeDefault = setlocale(LC_CTYPE, nullptr))
++#else
+     if (auto* localeDefault = setlocale(LC_MESSAGES, nullptr))
++#endif
+         return localeDefault;
+     return "";
+ }
+ 
+ const char* currentTextBreakLocaleID()
+ {
++#if OS(WINDOWS) && PLATFORM(GTK)
++    if (auto* localeDefault = setlocale(LC_CTYPE, nullptr))
++#else
+     if (auto* localeDefault = setlocale(LC_MESSAGES, nullptr))
++#endif
+         return localeDefault;
+     return "en_us";
+ }
