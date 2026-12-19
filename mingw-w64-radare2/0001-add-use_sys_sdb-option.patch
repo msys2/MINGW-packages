@@ -1,0 +1,97 @@
+Add a use_sys_sdb option to build against an installed sdb
+
+radare2 always builds the sdb subproject. With use_sys_sdb=true use the sdb
+library found by pkg-config and the installed sdb tool instead: the tool is
+copied into the build tree so that the custom targets that depend on it keep
+working, and sdb is listed in the Requires of r_util.pc instead of shipping
+the sdb headers in include/libr/sdb.
+
+--- a/meson.build
++++ b/meson.build
+@@ -564,23 +564,40 @@
+ ]
+ install_data(script_files, install_dir: r2_scripts)
+ 
+-libsdb_sp = subproject('sdb')
+-libsdb_static = libsdb_sp.get_variable('libsdb_static')
+ default_library_type = get_option('default_library')
+-if host_machine.system() == 'uefi'
+-  libsdb_dynamic = libsdb_static
+-elif default_library_type != 'static'
+-  libsdb_dynamic = libsdb_sp.get_variable('libsdb').get_shared_lib()
+-endif
+-libsdb_includes = libsdb_sp.get_variable('sdb_inc')
+-libsdb_version = libsdb_sp.get_variable('sdb_version')
+-
+-sdb_dep = declare_dependency(
+-  link_whole: libsdb_static,
+-  include_directories: libsdb_includes
+-)
++use_sys_sdb = get_option('use_sys_sdb')
++if use_sys_sdb
++  message('Using system sdb library')
++  sys_sdb = dependency('sdb')
++  libsdb_static = []
++  libsdb_includes = []
++  libsdb_version = sys_sdb.version()
++  sdb_dep = sys_sdb
++  # The build runs the sdb tool from custom targets that depend on it, so give
++  # it a place in the build tree instead of using find_program() directly.
++  sdb_exe = custom_target('sdb',
++    output: 'sdb' + (host_machine.system() == 'windows' ? '.exe' : ''),
++    command: [py3_exe, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])',
++      find_program('sdb').full_path(), '@OUTPUT@'],
++    build_by_default: true)
++else
++  libsdb_sp = subproject('sdb')
++  libsdb_static = libsdb_sp.get_variable('libsdb_static')
++  if host_machine.system() == 'uefi'
++    libsdb_dynamic = libsdb_static
++  elif default_library_type != 'static'
++    libsdb_dynamic = libsdb_sp.get_variable('libsdb').get_shared_lib()
++  endif
++  libsdb_includes = libsdb_sp.get_variable('sdb_inc')
++  libsdb_version = libsdb_sp.get_variable('sdb_version')
++
++  sdb_dep = declare_dependency(
++    link_whole: libsdb_static,
++    include_directories: libsdb_includes
++  )
+ 
+-sdb_exe = libsdb_sp.get_variable('sdb_exe')
++  sdb_exe = libsdb_sp.get_variable('sdb_exe')
++endif
+ 
+ if host_machine.system() == 'windows'
+ copyinout = [
+@@ -609,7 +626,7 @@
+     lib_extension = '.dll'
+ endif
+ 
+-if host_machine.system() == 'uefi' or default_library_type != 'static'
++if not use_sys_sdb and (host_machine.system() == 'uefi' or default_library_type != 'static')
+   libsdb_install = custom_target('libr2sdb',
+     input : libsdb_dynamic,
+     output : 'libsdb' + lib_extension,
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -41,6 +41,7 @@
+ option('want_zydis', type: 'boolean', value: true)
+ option('use_sys_capstone', type: 'boolean', value: false)
+ option('use_sys_zydis', type: 'boolean', value: false)
++option('use_sys_sdb', type: 'boolean', value: false)
+ option('use_capstone_version', type: 'combo', choices: ['v4', 'v5', 'next', 'v6'], value: 'v5')
+ option('use_sys_magic', type: 'boolean', value: false)
+ option('use_sys_zip', type: 'boolean', value: false)
+--- a/libr/util/meson.build
++++ b/libr/util/meson.build
+@@ -175,7 +175,8 @@
+ endif
+ 
+ pkgconfig_mod.generate(r_util,
+-  subdirs: ['libr', 'libr/sdb'],
++  subdirs: get_option('use_sys_sdb') ? ['libr'] : ['libr', 'libr/sdb'],
++  requires: get_option('use_sys_sdb') ? ['sdb'] : [],
+   version: r2_version,
+   libraries: pkgcfg_sanitize_libs,
+   name: 'r_util',
