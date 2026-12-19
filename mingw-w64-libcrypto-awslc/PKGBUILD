@@ -1,0 +1,93 @@
+_realname=libcrypto-awslc
+_pkgname=aws-lc
+pkgbase=mingw-w64-${_realname}
+pkgname="${MINGW_PACKAGE_PREFIX}-${_realname}"
+pkgver=5.18.0
+pkgrel=1
+pkgdesc="General-purpose cryptographic library maintained by the AWS Cryptography team (mingw-w64)"
+arch=('any')
+mingw_arch=('ucrt64' 'clang64' 'clangarm64')
+url='https://aws.github.io/aws-lc/headers.html'
+msys2_repository_url='https://github.com/aws/aws-lc'
+msys2_references=(
+  'archlinux: libcrypto-awslc'
+  'anitya: 376091'
+)
+license=('spdx:Apache-2.0 OR ISC')
+depends=("${MINGW_PACKAGE_PREFIX}-cc-libs")
+makedepends=("${MINGW_PACKAGE_PREFIX}-cc"
+             "${MINGW_PACKAGE_PREFIX}-cmake"
+             "${MINGW_PACKAGE_PREFIX}-go"
+             "${MINGW_PACKAGE_PREFIX}-ninja"
+             "${MINGW_PACKAGE_PREFIX}-perl"
+             "${MINGW_PACKAGE_PREFIX}-rust-bindgen")
+source=("${_pkgname}-${pkgver}.tar.gz::https://github.com/aws/aws-lc/archive/refs/tags/v${pkgver}.tar.gz"
+        '0001-mingw-cohabitation.patch')
+sha256sums=('f42816a0882ad20bf6d510d5fbafc5976840aa1e6127736d2907ee41b0d06f13'
+            'ad16655a582dda6c1d3c9825b02d96945a997d40419e5d5672a1593aaeeff225')
+
+run_cmake() {
+  local build_dir="${1}"
+  shift
+  MSYS2_ARG_CONV_EXCL="-DCMAKE_INSTALL_PREFIX=" \
+  cmake -Wno-author -Wno-deprecated \
+    -S . -B "${build_dir}" \
+    -GNinja \
+    -DCMAKE_BUILD_TYPE=None \
+    -DBUILD_SHARED_LIBS=ON \
+    -DGENERATE_RUST_BINDINGS=ON \
+    -DBUILD_LIBSSL=OFF \
+    -DBUILD_TOOL=OFF \
+    -DBUILD_TESTING=OFF \
+    -DENABLE_SOURCE_MODIFICATION=OFF \
+    -DCMAKE_INSTALL_PREFIX="${MINGW_PREFIX}" \
+    -DCMAKE_SHARED_LINKER_FLAGS="${LDFLAGS}" \
+    -DCMAKE_EXE_LINKER_FLAGS="${LDFLAGS}" \
+    "$@"
+}
+
+prepare() {
+  cd "${_pkgname}-${pkgver}"
+  patch -Nbp1 -i "${srcdir}/0001-mingw-cohabitation.patch"
+
+  # Build an unprefixed static library first to generate the symbol list
+  # required for the prefixed shared library build.
+  run_cmake build-unprefixed \
+    -DBUILD_SHARED_LIBS=OFF
+}
+
+build() {
+  cd "${_pkgname}-${pkgver}"
+  ninja -C build-unprefixed
+
+  msg2 "Generating awslc symbol list"
+  go run util/read_symbols.go \
+    build-unprefixed/crypto/libcrypto-awslc.a \
+    > aws-lc-symbols.txt
+
+  run_cmake build \
+    -DENABLE_SYMBOL_VERSIONING=OFF \
+    -DBORINGSSL_PREFIX=aws_lc \
+    -DBORINGSSL_PREFIX_SYMBOLS="$(cygpath -m "${PWD}/aws-lc-symbols.txt")"
+
+  ninja -C build
+}
+
+package() {
+  cd "${_pkgname}-${pkgver}"
+  DESTDIR="${pkgdir}" ninja -C build install
+
+  # Work around aws-lc-sys using -lcrypto regardless of pkg-config,
+  # see https://github.com/aws/aws-lc-rs/issues/1327
+  install -d "${pkgdir}${MINGW_PREFIX}/lib/aws-lc/"
+  for lib in libcrypto.dll.a libcrypto-awslc.dll.a; do
+    install -m644 "${pkgdir}${MINGW_PREFIX}/lib/libcrypto-awslc.dll.a" \
+      "${pkgdir}${MINGW_PREFIX}/lib/aws-lc/${lib}"
+  done
+  sed -i -e 's|\\|/|g' \
+         -e 's|^libdir=${prefix}/lib$|libdir=${prefix}/lib/aws-lc|' \
+    "${pkgdir}${MINGW_PREFIX}/lib/pkgconfig"/*.pc
+
+  install -Dm644 LICENSE \
+    "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+}
