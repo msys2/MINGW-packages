@@ -1,0 +1,114 @@
+diff -ruN a/builder/system_detect.rs b/builder/system_detect.rs
+--- a/builder/system_detect.rs	2006-07-24 09:21:28 +0800
++++ b/builder/system_detect.rs	2026-12-19 18:42:25 +0800
+@@ -37,11 +37,10 @@
+ use crate::system_library::{InstallLayout, SystemLib};
+ use crate::{
+     emit_warning, get_system_bindings_path, get_system_skip_version_check, optional_env_target,
+-    use_system,
++    target_env, target_os, use_system,
+ };
+ use std::path::{Path, PathBuf};
+ 
+-#[cfg(unix)]
+ const PKG_CONFIG_MODULES: &[&str] = &["openssl", "aws-lc", "libcrypto", "libcrypto-awslc"];
+ 
+ /// Returns candidate install layouts discovered from generic locations, in
+@@ -96,6 +95,20 @@
+     candidates
+ }
+ 
++/// Whether pkg-config-based discovery should be attempted for the target.
++///
++/// pkg-config is native to Unix, and MinGW targets (`*-pc-windows-gnu` and
++/// `*-pc-windows-gnullvm`, as shipped by MSYS2, mingw-builds, etc.) commonly
++/// provide it too. MSVC targets are left to the explicit-path and vcpkg
++/// mechanisms, matching `openssl-sys`.
++fn pkg_config_supported() -> bool {
++    if target_os() == "windows" {
++        target_env() == "gnu"
++    } else {
++        true
++    }
++}
++
+ /// Probes pkg-config for AWS-LC, trying the `openssl` module first (what
+ /// `openssl-sys` keys on), followed by AWS-LC's native package names, and
+ /// returns a candidate layout for each that resolves. The bindings prefix is
+@@ -109,8 +122,10 @@
+ /// crate's separate `env_metadata` (left enabled), so the probe still emits
+ /// `rerun-if-env-changed` for `PKG_CONFIG_PATH` and its target variants — those
+ /// stay tracked for rebuilds alongside the `OPENSSL_*`/`*_USE_SYSTEM` inputs.
+-#[cfg(unix)]
+ fn pkg_config_candidates() -> Vec<InstallLayout> {
++    if !pkg_config_supported() {
++        return Vec::new();
++    }
+     PKG_CONFIG_MODULES
+         .iter()
+         .filter_map(|module| {
+@@ -132,11 +147,6 @@
+         .collect()
+ }
+ 
+-#[cfg(not(unix))]
+-fn pkg_config_candidates() -> Vec<InstallLayout> {
+-    Vec::new()
+-}
+-
+ fn bindings_prefix_from_include_dir(include_dir: &Path) -> Option<PathBuf> {
+     let parent = include_dir.parent()?;
+     if include_dir.file_name().and_then(|name| name.to_str()) == Some("aws-lc")
+diff -ruN a/builder/system_library.rs b/builder/system_library.rs
+--- a/builder/system_library.rs	2006-07-24 09:21:28 +0800
++++ b/builder/system_library.rs	2026-12-19 18:52:26 +0800
+@@ -668,14 +668,20 @@
+ /// shared build that disables `ENABLE_PRE_SONAME_BUILD`, where AWS-LC's
+ /// `CMake` appends the `-awslc` SONAME suffix to the library file name.
+ ///
++/// Prefer `crypto-awslc` when both names are present in the install directory:
++/// some distributions (e.g. MSYS2's cohabitation layout) provide the `-awslc`
++/// name alongside an OpenSSL-compatible `crypto` alias, and a generic
++/// `-lcrypto` can then be resolved earlier from another search directory
++/// (such as the OpenSSL package's prefix) instead of this AWS-LC install.
++///
+ /// Note: the `BORINGSSL_PREFIX` symbol-prefixing feature does *not* rename
+ /// the library file in upstream AWS-LC's build — it only renames the
+ /// symbols inside. Do not try to apply the symbol prefix here.
+-const CRYPTO_LIB_CANDIDATES: &[&str] = &["crypto", "crypto-awslc"];
++const CRYPTO_LIB_CANDIDATES: &[&str] = &["crypto-awslc", "crypto"];
+ 
+ /// Candidate bare library names for libssl, in preference order.
+ /// See `CRYPTO_LIB_CANDIDATES` for the rationale.
+-const SSL_LIB_CANDIDATES: &[&str] = &["ssl", "ssl-awslc"];
++const SSL_LIB_CANDIDATES: &[&str] = &["ssl-awslc", "ssl"];
+ 
+ /// Resolves a library, choosing the linkage form based on `requested_lib_type`.
+ ///
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-24 09:21:28 +0800
++++ b/Cargo.toml	2026-12-19 18:42:25 +0800
+@@ -118,5 +118,5 @@
+ [build-dependencies.fs_extra]
+ version = "1.3.0"
+ 
+-[target."cfg(unix)".build-dependencies.pkg-config]
++[target.'cfg(any(unix, all(windows, target_env = "gnu")))'.build-dependencies.pkg-config]
+ version = "0.3.31"
+diff -ruN a/Cargo.toml.orig b/Cargo.toml.orig
+--- a/Cargo.toml.orig	2006-07-24 09:21:28 +0800
++++ b/Cargo.toml.orig	2026-12-19 18:42:25 +0800
+@@ -80,9 +80,10 @@
+ cc = { workspace = true, features = ["parallel"] }
+ bindgen = { workspace = true, optional = true }
+ 
+-[target.'cfg(unix)'.build-dependencies]
+-# Used only for auto-detecting a system-installed AWS-LC on Unix; not available
+-# (and not used) on Windows/MSVC.
++[target.'cfg(any(unix, all(windows, target_env = "gnu")))'.build-dependencies]
++# Used for auto-detecting a system-installed AWS-LC on Unix and on MinGW
++# targets (Windows GNU/GNULLVM, e.g. MSYS2), where pkg-config is commonly
++# available; not used on Windows/MSVC.
+ pkg-config = { workspace = true }
+ 
+ [package.metadata.aws-lc-sys]
