@@ -4,6 +4,9 @@ GCC builds use jumbo_file_merge_limit=50 to fit the CI time limit. With
 that many files per unit some sources collide; each is compiled on its
 own instead (jumbo_excluded_sources):
 
+  base                threading/platform_thread_metrics_win.cc
+                      GetImpreciseCumulativeCPUUsage() also defined, with
+                      another return type, in process/process_metrics_win.cc
   net                 http/transport_security_persister.cc
                       kVersionKey also defined in http_server_properties_manager.cc
   services/network    url_loader.cc
@@ -16,9 +19,15 @@ own instead (jumbo_excluded_sources):
   blink/platform      image-encoders/image_encoder.cc
                       jpeglib.h pulls in <shlwapi.h> on mingw; its StrCat ->
                       StrCatW macro breaks blink's StrCat() in later files
-  content/browser     renderer_host/render_frame_host_impl.cc
+  blink/webaudio      realtime_audio_destination_handler.cc
+                      kDefaultNumberOfInputChannels also in convolver_handler.cc
+  content/browser     renderer_host/render_frame_host_impl.cc, hid/hid_service.cc
                       unqualified features:: resolves to content::features
+                      renderer_host/media/in_process_video_capture_device_launcher.cc
+                      pulls in mingw's <dshow.h> -> <windowsx.h>, leaking
+                      macros such as IsRestored() into later files
   v8_compiler         src/compiler/backend/instruction-selector.cc
+                      src/compiler/backend/x64/instruction-selector-x64.cc (x64 only)
                       namespace-scope "using namespace turboshaft" makes
                       Type/FrameState ambiguous in later files
                       src/compiler/pipeline.cc
@@ -26,21 +35,50 @@ own instead (jumbo_excluded_sources):
                       the turboshaft *-phase.h headers in later files
 
 Verified by building every jumbo object of QtWebEngineCore with GCC 16
-at limit 50. Clang builds (limit 20) only lose those few merges.
+at limit 50 (6.140.1). Clang builds (limit 20) only lose those few merges.
 
+--- a/src/3rdparty/chromium/base/BUILD.gn
++++ b/src/3rdparty/chromium/base/BUILD.gn
+@@ -2005,6 +2005,10 @@
+     # lmerrlog.h and pdh.h have different definitions of HLOG.
+     jumbo_excluded_sources += [ "win/win_util.cc" ]
+ 
++    # GetImpreciseCumulativeCPUUsage() is also defined, with another return
++    # type, in process/process_metrics_win.cc.
++    jumbo_excluded_sources += [ "threading/platform_thread_metrics_win.cc" ]
++
+     deps += [ "//base/win:base_win_buildflags" ]
+ 
+     if (com_init_check_hook_disabled) {
 --- a/src/3rdparty/chromium/content/browser/BUILD.gn
 +++ b/src/3rdparty/chromium/content/browser/BUILD.gn
-@@ -2537,7 +2537,9 @@
+@@ -2537,7 +2537,15 @@
      ]
    }
  
 -  jumbo_excluded_sources = []
 +  # Unqualified features:: resolves to content::features when merged with
 +  # files that open that namespace.
-+  jumbo_excluded_sources = [ "renderer_host/render_frame_host_impl.cc" ]
++  jumbo_excluded_sources = [
++    "renderer_host/render_frame_host_impl.cc",
++
++    # Pulls in mingw's <dshow.h>, which includes <windowsx.h> and leaks
++    # macros such as IsRestored() into later files of the jumbo unit.
++    "renderer_host/media/in_process_video_capture_device_launcher.cc",
++  ]
  
    if (enable_bluetooth_emulation) {
      deps += [
+@@ -3590,6 +3598,9 @@
+     ]
+     jumbo_excluded_sources += [
+       "devtools/protocol/webauthn_handler.cc",
++
++      # Unqualified features:: resolves to content::features when merged.
++      "hid/hid_service.cc",
+     ]
+ 
+     if (!is_fuchsia && !is_qtwebengine) {
 --- a/src/3rdparty/chromium/extensions/browser/BUILD.gn
 +++ b/src/3rdparty/chromium/extensions/browser/BUILD.gn
 @@ -96,6 +96,9 @@
@@ -87,6 +125,17 @@ at limit 50. Clang builds (limit 20) only lose those few merges.
    jumbo_excluded_sources += rebase_path([ "scroll_animator.cc" ], "", "scroll")
    jumbo_excluded_sources += rebase_path([ "soft_navigation_heuristics.cc" ], "", "timing")
    jumbo_excluded_sources += [ "//third_party/blink/renderer/bindings/core/v8/script_decoder.cc" ]
+--- a/src/3rdparty/chromium/third_party/blink/renderer/modules/webaudio/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/modules/webaudio/BUILD.gn
+@@ -5,6 +5,8 @@
+ import("//third_party/blink/renderer/modules/modules.gni")
+ 
+ blink_modules_sources("webaudio") {
++  # kDefaultNumberOfInputChannels also defined in convolver_handler.cc
++  jumbo_excluded_sources = [ "realtime_audio_destination_handler.cc" ]
+   sources = [
+     "analyser_handler.cc",
+     "analyser_handler.h",
 --- a/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
 +++ b/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
 @@ -1697,6 +1697,9 @@
@@ -116,3 +165,13 @@ at limit 50. Clang builds (limit 20) only lose those few merges.
  ]
  
  if (v8_current_cpu == "x86") {
+@@ -5263,6 +5269,9 @@
+     "src/compiler/backend/x64/instruction-selector-x64.cc",
+     "src/compiler/backend/x64/unwinding-info-writer-x64.cc",
+   ]
++  # namespace-scope "using namespace turboshaft", like instruction-selector.cc
++  v8_compiler_jumbo_excluded_sources +=
++      [ "src/compiler/backend/x64/instruction-selector-x64.cc" ]
+ } else if (v8_current_cpu == "arm") {
+   v8_compiler_sources += [
+     ### gcmole(arm) ###
