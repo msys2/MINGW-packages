@@ -1,0 +1,758 @@
+From aa9613a3599c4063e918ac41563c34ad911cd14b Mon Sep 17 00:00:00 2001
+From: Iain Sandoe <iain@sandoe.co.uk>
+Date: Sat, 7 Nov 2026 12:42:27 +0000
+Subject: [PATCH] C++: Avoid undefined unified (C4) ctors [PR125359].
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+On a target with no front-end-usable alias, -fdeclone-ctor-dtor turns a
+maybe-in-charge cdtor into C1/C2 thunks branching to a unified body (C4).
+Inlining a thunk materialises a call to that C4 — but no source can name
+a C4, so no translation unit can be asked to export one.  Where the cdtor
+linkage is still undecided, nothing emits it and the link fails on an undefined
+reference. -Os implies -fdeclone-ctor-dtor, so this is an -Os defect.
+
+This fix has two parts:
+
+1. Decline thunks for  a cdtor whose linkage is not yet known and whose
+   output is deferred.
+
+2. When we do output a vague-linkage body, make it hidden visibility - that
+   way we get at most one instance per DSO (satisfying the objective of -Os)
+   but we do not pollute the exported symbols with useless C4s.
+
+Adding several testcases to cover the set of conditions - including -Os -flto
+which is not generally covered.
+
+Testcase input from an LLM:
+Assisted-by: Claude <noreply@anthropic.com>
+
+	PR c++/125359
+
+gcc/cp/ChangeLog:
+
+	* optimize.cc (maybe_thunk_body): Refuse to thunk a deferred cdtor
+	with unknown linkage.  When bodys for such are emitted make them
+	hidden.
+
+gcc/ChangeLog:
+
+	* doc/invoke.texi (fdeclone-ctor-dtor): Note restrictions on the
+	applicability of the optimisation.
+
+gcc/testsuite/ChangeLog:
+
+	* g++.dg/opt/declone4.C: New test.
+	* g++.dg/opt/declone5.C: New test.
+	* g++.dg/opt/declone6-b.cc: New test.
+	* g++.dg/opt/declone6.C: New test.
+	* g++.dg/opt/declone6.h: New test.
+	* g++.dg/opt/declone7-lto.C: New test.
+	* g++.dg/opt/declone7.C: New test.
+	* g++.dg/opt/declone8-b.cc: New test.
+	* g++.dg/opt/declone8.C: New test.
+	* g++.dg/opt/declone8.h: New test.
+
+Signed-off-by: Iain Sandoe <iain@sandoe.co.uk>
+---
+ gcc/cp/optimize.cc                       | 36 ++++++++++-
+ gcc/doc/invoke.texi                      |  4 ++
+ gcc/testsuite/g++.dg/modules/clone-6_a.C | 19 ++++++
+ gcc/testsuite/g++.dg/modules/clone-6_b.C | 17 +++++
+ gcc/testsuite/g++.dg/opt/declone4.C      | 57 ++++++++++++++++
+ gcc/testsuite/g++.dg/opt/declone5.C      | 82 ++++++++++++++++++++++++
+ gcc/testsuite/g++.dg/opt/declone6-b.cc   | 11 ++++
+ gcc/testsuite/g++.dg/opt/declone6.C      | 64 ++++++++++++++++++
+ gcc/testsuite/g++.dg/opt/declone6.h      | 29 +++++++++
+ gcc/testsuite/g++.dg/opt/declone7-lto.C  | 80 +++++++++++++++++++++++
+ gcc/testsuite/g++.dg/opt/declone7.C      | 23 +++++++
+ gcc/testsuite/g++.dg/opt/declone8-b.cc   |  8 +++
+ gcc/testsuite/g++.dg/opt/declone8.C      | 59 +++++++++++++++++
+ gcc/testsuite/g++.dg/opt/declone8.h      | 31 +++++++++
+ gcc/testsuite/g++.dg/opt/declone9.C      | 26 ++++++++
+ 15 files changed, 544 insertions(+), 2 deletions(-)
+ create mode 100644 gcc/testsuite/g++.dg/modules/clone-6_a.C
+ create mode 100644 gcc/testsuite/g++.dg/modules/clone-6_b.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone4.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone5.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone6-b.cc
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone6.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone6.h
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone7-lto.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone7.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone8-b.cc
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone8.C
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone8.h
+ create mode 100644 gcc/testsuite/g++.dg/opt/declone9.C
+
+diff --git a/gcc/cp/optimize.cc b/gcc/cp/optimize.cc
+index 0afeefd5704..99fd0632405 100644
+--- a/gcc/cp/optimize.cc
++++ b/gcc/cp/optimize.cc
+@@ -266,6 +266,10 @@ maybe_thunk_body (tree fn, bool force)
+   if (!force && !flag_declone_ctor_dtor)
+     return 0;
+ 
++  /* The cdtor is already known to be defined elsewhere.  */
++  if (!force && DECL_REALLY_EXTERN (fn))
++    return 0;
++
+   /* If function accepts variable arguments, give up.  */
+   last_arg = tree_last (TYPE_ARG_TYPES (TREE_TYPE (fn)));
+   if (last_arg != void_list_node)
+@@ -292,15 +296,16 @@ maybe_thunk_body (tree fn, bool force)
+   auto du = make_temp_override (deprecated_state,
+ 				UNAVAILABLE_DEPRECATED_SUPPRESS);
+ 
+-  DECL_ABSTRACT_P (fn) = false;
+-  if (!DECL_WEAK (fn))
++  if (!DECL_WEAK (fn) && !DECL_ONE_ONLY (fn))
+     {
++      DECL_ABSTRACT_P (fn) = false;
+       TREE_PUBLIC (fn) = false;
+       DECL_EXTERNAL (fn) = false;
+       DECL_INTERFACE_KNOWN (fn) = true;
+     }
+   else if (HAVE_COMDAT_GROUP)
+     {
++      DECL_ABSTRACT_P (fn) = false;
+       /* At eof, defer creation of mangling aliases temporarily.  */
+       bool save_defer_mangling_aliases = defer_mangling_aliases;
+       defer_mangling_aliases = true;
+@@ -327,6 +332,33 @@ maybe_thunk_body (tree fn, bool force)
+       DECL_WEAK (fn) = false;
+       DECL_COMDAT (fn) = false;
+     }
++  else
++    {
++      /* Thunks branch to the unified body, so some translation unit has to
++	 commit to emitting it, but we cannot decide this while the final
++	 linkage decision is still outstanding.  We do not get another chance,
++	 so a cdtor instantiated early, e.g. for constant evaluation, is not
++	 thunked even if this translation unit emits it later.  */
++      if (!force && !DECL_INTERFACE_KNOWN (fn) && DECL_DEFER_OUTPUT (fn))
++	return 0;
++      DECL_ABSTRACT_P (fn) = false;
++      if (force)
++	{
++	  /* Thunking is compulsory when forced, so the thunks will exist
++	     whatever the linkage decision turns out to be; record that this
++	     translation unit defines the body they branch to.  */
++	  DECL_EXTERNAL (fn) = false;
++	  DECL_INTERFACE_KNOWN (fn) = true;
++	}
++      /* The unified body stays public; however it is an implementation
++	 detail rather than an interface, so hide it.  The source cannot name
++	 it, so a visibility specified there applies only to the clones.  */
++      if (DECL_VISIBILITY (fn) < VISIBILITY_HIDDEN)
++	{
++	  DECL_VISIBILITY (fn) = VISIBILITY_HIDDEN;
++	  DECL_VISIBILITY_SPECIFIED (fn) = true;
++	}
++    }
+ 
+   /* Find the vtt_parm, if present.  */
+   for (vtt_parmno = -1, parmno = 0, fn_parm = DECL_ARGUMENTS (fn);
+diff --git a/gcc/doc/invoke.texi b/gcc/doc/invoke.texi
+index 793523f26c8..f673627692e 100644
+--- a/gcc/doc/invoke.texi
++++ b/gcc/doc/invoke.texi
+@@ -14392,6 +14392,10 @@ clones, which means two copies of the function.  With this option, the
+ base and complete variants are changed to be thunks that call a common
+ implementation.
+ 
++On targets without support for COMDAT groups, this optimisation will be
++omitted for cdtors that are instantiated early (for example in constant
++evaluation) even when the translation unit later emits them.
++
+ Enabled by @option{-Os}.
+ 
+ @opindex fdelete-null-pointer-checks
+diff --git a/gcc/testsuite/g++.dg/modules/clone-6_a.C b/gcc/testsuite/g++.dg/modules/clone-6_a.C
+new file mode 100644
+index 00000000000..b92767a1b42
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/modules/clone-6_a.C
+@@ -0,0 +1,19 @@
++// PR c++/125359
++// { dg-additional-options "-fmodules -Os" }
++// { dg-module-cmi M }
++
++export module M;
++
++export void foo (int);
++
++// The ctor is too large for the importer to inline.
++export template <typename T> struct S {
++  T n;
++  inline S (T x) : n (x)
++  {
++    foo (1); foo (2); foo (3); foo (4); foo (5); foo (6); foo (7); foo (8);
++    foo (n); foo (n+1); foo (n+2); foo (n+3); foo (n+4); foo (n+5); foo (n+6);
++  }
++};
++
++template struct S<int>;
+diff --git a/gcc/testsuite/g++.dg/modules/clone-6_b.C b/gcc/testsuite/g++.dg/modules/clone-6_b.C
+new file mode 100644
+index 00000000000..288551900ff
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/modules/clone-6_b.C
+@@ -0,0 +1,17 @@
++// PR c++/125359
++// { dg-additional-options "-fmodules -Os" }
++
++// The explicit instantiation is emitted by the exporter, so refer to the clones
++// that it publishes and not to a unified body, which it might not have.
++
++import M;
++
++int
++main ()
++{
++  S<int> a (1), b (2);
++  return a.n + b.n - 3;
++}
++
++// { dg-final { scan-assembler {_ZNW1M1SIiEC1Ei} } }
++// { dg-final { scan-assembler-not {_ZNW1M1SIiEC4Ei} } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone4.C b/gcc/testsuite/g++.dg/opt/declone4.C
+new file mode 100644
+index 00000000000..fd440a613ae
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone4.C
+@@ -0,0 +1,57 @@
++// PR c++/125359
++// A cdtor whose linkage is DECIDED and which this translation unit therefore
++// emits must still be decloned: the C1/C2 clones become thunks and the unified
++// C4 body is emitted.  That body must not be published.  Whether a C4 exists at
++// all is a private consequence of the flags the defining TU was built with, so
++// no other TU may name one.
++
++// { dg-do run }
++// { dg-options "-fdeclone-ctor-dtor -save-temps -fdump-tree-gimple" }
++
++struct V { int v; V (); };
++V::V () : v (1) {}
++
++struct B : virtual V
++{
++  int n;
++  B (int);
++};
++
++B::B (int x) : n (x * 3 + 1) {}
++
++struct D : B				// uses B::C2
++{
++  D (int x) : B (x) {}
++};
++
++B *p;
++D *q;
++
++int
++main ()
++{
++  p = new B (2);			// uses B::C1
++  q = new D (5);
++  return !(p->n == 7 && q->n == 16 && p->v == 1 && q->v == 1);
++}
++
++// { dg-final { scan-assembler "_ZN1BC4Ei" } }
++// { dg-final { scan-assembler-not "globa?l\[^\n\]*_ZN1BC4Ei" } }
++
++// The size win, asserted where the decision is MADE: the gimple dump is the
++// front end's own output, so it separates what the front end did from anything
++// the optimisers later do with it.  Each clone's whole body is a single
++// forwarding call to the unified body, which the dump distinguishes by its
++// extra in-charge parameter.  No assembly, so no object format and no call
++// mnemonic is involved.
++// { dg-final { scan-tree-dump-times {void B::B \(struct B \* const this, int x\)\s+\{\s+B::B \(this, 1, 0B, x\);\s+\}} 1 "gimple" } }
++// { dg-final { scan-tree-dump-times {void B::B \(struct B \* const this, const void \* \* __vtt_parm, int x\)\s+\{\s+B::B \(this, 0, __vtt_parm, x\);\s+\}} 1 "gimple" } }
++
++// The same objective stated over the whole program rather than one TU: no
++// unified body survives the link as a global definition.  nm's letter case is what carries that, so it is
++// restricted to Darwin, where hiding a definition does make it local; D::C4
++// here is one-only and relies on exactly that.  A wider selector would need
++// an effective target that probes locality rather than mere acceptance of
++// the attribute: PE-COFF accepts it and applies it to the export table,
++// leaving the symbol global.
++// { dg-final { scan-symbol-not {[ \t][TW][ \t][^\n]*_Z[^\n]*[CD]4E} { target *-*-darwin* } } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone5.C b/gcc/testsuite/g++.dg/opt/declone5.C
+new file mode 100644
+index 00000000000..3de8d70bce0
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone5.C
+@@ -0,0 +1,82 @@
++// PR c++/125359
++// A thunk and the unified body it calls stand in together for one cdtor, so
++// they have to be selected together at link time.
++
++// A target without COMDAT groups has nothing to bind them with, 
++// so we need to ensure that the unified body is emitted when used.
++
++// { dg-do run }
++// { dg-options "-fdeclone-ctor-dtor -save-temps -fdump-tree-gimple" }
++// { dg-require-visibility "" }
++
++struct V { int v; V () : v (1) {} };
++
++template <typename T>
++struct B : virtual V
++{
++  T n;
++  __attribute__((noinline)) B (T x) : n (x * 3 + 1) {}
++  __attribute__((noinline)) ~B () { n = 0; }
++};
++
++struct D : B<int>			// uses B<int>::C2
++{
++  D (int x) : B<int> (x) {}
++};
++
++B<int> *p;
++D *q;
++
++int
++main ()
++{
++  p = new B<int> (2);			// uses B<int>::C1
++  q = new D (5);
++  int r = !(p->n == 7 && q->n == 16 && p->v == 1 && q->v == 1);
++  delete p;
++  delete q;
++  return r;
++}
++
++// { dg-final { scan-assembler "_ZN1BIiEC4Ei" } }
++
++// For cases we need to emit it - we make it hidden (it is an impl. detail).
++// { dg-final { scan-hidden "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++// The C1/C2 clones are the interface and must stay as visible as the cdtor was.
++// { dg-final { scan-assembler "_ZN1BIiEC1Ei" } }
++// { dg-final { scan-not-hidden "_ZN1BIiEC1Ei" { target { ! comdat_group } } } }
++// C2 is the clone the derived class uses, so it needs the same treatment as C1.
++// { dg-final { scan-assembler "_ZN1BIiEC2Ei" } }
++// { dg-final { scan-not-hidden "_ZN1BIiEC2Ei" { target { ! comdat_group } } } }
++
++// The same applies to the dtor, which is why this test has one and deletes both
++// objects: the unified body is hidden, the clones are not.
++// { dg-final { scan-assembler "_ZN1BIiED4Ev" } }
++// { dg-final { scan-hidden "_ZN1BIiED4Ev" { target { ! comdat_group } } } }
++// { dg-final { scan-not-hidden "_ZN1BIiED1Ev" { target { ! comdat_group } } } }
++// { dg-final { scan-not-hidden "_ZN1BIiED2Ev" { target { ! comdat_group } } } }
++
++// D is a NON-TEMPLATE class whose implicit-inline cdtor is still one-only, which
++// is a separate population from B<int> above; it must be treated the same way.
++// { dg-final { scan-hidden "_ZN1DC4Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-not-hidden "_ZN1DC1Ei" { target { ! comdat_group } } } }
++
++// The size win, asserted where the decision is MADE: the gimple dump is the
++// front end's own output, so it separates what the front end did from anything
++// the optimisers later do with it.  Each clone's whole body is a single
++// forwarding call to the unified body, which the dump distinguishes by its
++// extra in-charge parameter.  No assembly, so no object format and no call
++// mnemonic is involved.
++// { dg-final { scan-tree-dump-times {void B<int>::B \(struct B \* const this, int x\)\s+\{\s+B<int>::B \(this, 1, 0B, x\);\s+\}} 1 "gimple" } }
++// { dg-final { scan-tree-dump-times {void B<int>::B \(struct B \* const this, const void \* \* __vtt_parm, int x\)\s+\{\s+B<int>::B \(this, 0, __vtt_parm, x\);\s+\}} 1 "gimple" } }
++// ... and the same for the destructor, whose clones are a separate population.
++// { dg-final { scan-tree-dump-times {void B<int>::~B \(struct B \* const this\)\s+\{\s+B<int>::~B \(this, 2, 0B\);\s+\}} 1 "gimple" } }
++// { dg-final { scan-tree-dump-times {void B<int>::~B \(struct B \* const this, const void \* \* __vtt_parm\)\s+\{\s+B<int>::~B \(this, 0, __vtt_parm\);\s+\}} 1 "gimple" } }
++
++// And over the whole program rather than one TU: no unified body survives the
++// link as a global definition.  nm's letter case is what carries that, so it is
++// restricted to Darwin, where hiding a definition does make it local.  A
++// wider selector would need an effective target that probes locality rather
++// than mere acceptance of the attribute: PE-COFF accepts it and applies it
++// to the export table, leaving the symbol global.
++// { dg-final { scan-symbol-not {[ \t][TW][ \t][^\n]*_Z[^\n]*[CD]4E} { target *-*-darwin* } } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone6-b.cc b/gcc/testsuite/g++.dg/opt/declone6-b.cc
+new file mode 100644
+index 00000000000..c99005bb897
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone6-b.cc
+@@ -0,0 +1,11 @@
++// The DESIGNATED EMITTER for declone6.C.  It includes the same header, so it
++// sees the `extern template' declaration, and then overrides it with an
++// explicit instantiation DEFINITION -- which [temp.explicit] permits provided
++// the definition follows the declaration, as it does here.  This is the only
++// standard-sanctioned way to nominate one TU out of many to emit the entity,
++// and [temp.explicit] requires one: an entity used under an explicit
++// instantiation declaration must be the subject of an explicit instantiation
++// definition somewhere in the program.
++#include "declone6.h"
++
++template struct B<int>;			// the override: emit them HERE
+diff --git a/gcc/testsuite/g++.dg/opt/declone6.C b/gcc/testsuite/g++.dg/opt/declone6.C
+new file mode 100644
+index 00000000000..cc568567926
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone6.C
+@@ -0,0 +1,64 @@
++// PR c++/125359
++// The explicit instantiation declaration case, with no library involved.
++//
++// declone6.h holds inline definitions plus `extern template struct B<int>;', so
++// the bodies are VISIBLE in both TUs while neither is told to emit them, and
++// declone6-b.cc is the one designated emitter.  The program is exactly what
++// [temp.explicit] asks for.
++//
++// At -Os the clones become forwarding thunks to a unified C4 body.  Inlining a
++// thunk here materialises a call to that C4 -- but no source can name a C4, so
++// no TU can be asked to export one, and this TU is not the emitter.  Before the
++// fix this TU was left referencing __ZN1BIiEC4Ei; after it, it references the
++// C1 and C2 clones, which are exactly the symbols the emitter publishes.
++
++// { dg-do run }
++// { dg-options "-std=gnu++20 -Os -save-temps" }
++// { dg-additional-sources "declone6-b.cc" }
++
++#include "declone6.h"
++
++struct D : B<int>			// derived: uses B<int>::C2 (base-object ctor)
++{
++  D (int x) : B<int> (x) {}
++};
++
++B<int> *p;
++D *q;
++
++int
++main ()
++{
++  p = new B<int> (2);			// uses B<int>::C1 (complete-object ctor)
++  q = new D (5);
++  return !(p->n != 0 && q->n != 0 && b_probe != 0);
++}
++
++// { dg-final { scan-assembler-not "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++// Both clones, separately: a single C[12] pattern is satisfied by half the shape.
++// These are also what keeps the test HONEST -- if the ctor ever became small enough
++// to inline wholesale, this TU would reference neither clone and these rows fail
++// rather than the test passing without exercising anything.
++// { dg-final { scan-assembler "_ZN1BIiEC1Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-assembler "_ZN1BIiEC2Ei" { target { ! comdat_group } } } }
++
++// The designated emitter is the TU where the decision is visible, so scan it too.
++// It must publish the clones and must NOT have been asked for a unified body.
++// { dg-final { scan-file-not declone6-b.s "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-file declone6-b.s "_ZN1BIiEC1Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-file declone6-b.s "_ZN1BIiEC2Ei" { target { ! comdat_group } } } }
++
++// ... and in that same TU the COPY ctor IS decloned -- its unified body is emitted,
++// and hidden -- because nothing forced it out during the parse.  That is the
++// control: it shows declone is active there, so the absent C4 above is a decision
++// about this cdtor and not declone being disabled.  Whether the clones then keep
++// the call or copy that body back is the inliner's business, and at -Os this one
++// is small enough that they copy it; the decloning is what is asserted here.
++// { dg-final { scan-file declone6-b.s "_ZN1BIiEC4ERKS0_" { target { ! comdat_group } } } }
++
++// Over the whole program: no unified body is left as a global definition.  nm's letter case is what carries that, so it is
++// restricted to Darwin, where hiding a definition does make it local.  A
++// wider selector would need an effective target that probes locality rather
++// than mere acceptance of the attribute: PE-COFF accepts it and applies it
++// to the export table, leaving the symbol global.
++// { dg-final { scan-symbol-not {[ \t][TW][ \t][^\n]*_Z[^\n]*[CD]4E} { target *-*-darwin* } } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone6.h b/gcc/testsuite/g++.dg/opt/declone6.h
+new file mode 100644
+index 00000000000..c6d327e1077
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone6.h
+@@ -0,0 +1,29 @@
++// Shared "header" for declone6.C and declone6-aux.cc.  The definitions must be
++// inline to live here, which is the point: the explicit instantiation
++// DECLARATION below tells every includer not to emit them, and exactly one TU
++// overrides it with an explicit instantiation DEFINITION to become the
++// designated emitter (declone6-aux.cc).
++//
++// Shaped after std::basic_string
++
++template <typename T>
++struct B
++{
++  T n;
++
++  constexpr B (T x) : n (x)
++  {
++    for (int i = 0; i < 16; i++)
++      n += (x ^ i) + (n >> 1);
++  }
++
++  constexpr B (const B &o) : n (o.n) { n += 1; }
++
++  constexpr ~B () { n = 0; }
++};
++
++// The constant-expression use, before the declaration below.
++constexpr int b_probe = B<int> (1).n;
++
++// Only now: "do not instantiate the definitions here."
++extern template struct B<int>;
+diff --git a/gcc/testsuite/g++.dg/opt/declone7-lto.C b/gcc/testsuite/g++.dg/opt/declone7-lto.C
+new file mode 100644
+index 00000000000..2978bb4b431
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone7-lto.C
+@@ -0,0 +1,80 @@
++// PR c++/125359 & 111019
++
++// The LTO suite does not normally cover -Os -lto
++// { dg-do run }
++// { dg-require-effective-target lto }
++// { dg-options "-std=gnu++20 -Os -flto -fstrict-aliasing" }
++// { dg-skip-if "requires hosted libstdc++ for cassert" { ! hostedlib } }
++
++#include <cassert>
++#include <memory>
++#include <string>
++
++class Base
++{
++public:
++  Base* previous = nullptr;
++  Base* next = nullptr;
++  Base* target = nullptr;
++};
++
++class Target : public Base
++{
++public:
++  __attribute__((always_inline)) ~Target()
++  {
++    while (this->next)
++    {
++      Base* n = this->next;
++
++      if (n->previous)
++        n->previous->next = n->next;
++      if (n->next)
++        n->next->previous = n->previous;
++      n->previous = nullptr;
++      n->next = nullptr;
++      n->target = nullptr;
++    }
++  }
++};
++
++template <typename T>
++class TargetWithData final : public Target
++{
++public:
++  TargetWithData(T data)
++    : data(data)
++  {}
++  T data;
++};
++
++void test()
++{
++  Base ptr;
++  {
++    auto data = std::make_unique<TargetWithData<std::string>>(std::string("asdf"));
++    ptr.target = &*data;
++    ptr.previous = &*data;
++    data->next = &ptr;
++
++    assert(ptr.target != nullptr);
++  }
++  assert(ptr.target == nullptr);
++}
++
++int main(int, char**)
++{
++  test();
++  return 0;
++}
++
++// { dg-final { scan-symbol {C1EO} } }
++
++// No unified body is left in the program as a global definition.  This is the
++// only form of that assertion which survives -flto, there being no per-TU
++// assembly to scan; the symbol it bears on here is the unique_ptr D4, which is
++// hidden in the pre-LTO assembly and local after LTO has privatised it.
++// Restricted to Darwin for the same reason as the other declone cases: the
++// assertion reads nm's letter case, which only tracks hiding on a target
++// where a hidden definition is made local.
++// { dg-final { scan-symbol-not {[ \t][TW][ \t][^\n]*_Z[^\n]*[CD]4E} { target *-*-darwin* } } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone7.C b/gcc/testsuite/g++.dg/opt/declone7.C
+new file mode 100644
+index 00000000000..2035f24c529
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone7.C
+@@ -0,0 +1,23 @@
++// PR c++/125359 & 111019
++
++// Reduced testcase for PR125359
++
++// { dg-do run }
++// { dg-options "-std=gnu++20 -Os -save-temps" }
++// { dg-skip-if "requires hosted libstdc++ for <string>" { ! hostedlib } }
++
++#include <string>
++
++std::string *p;
++
++int
++main ()
++{
++  std::string x ("hello");
++  p = new std::string (static_cast<std::string &&> (x));
++  return *p != "hello";
++}
++
++// { dg-final { scan-assembler-not "C4E" { target { ! comdat_group } } } }
++// { dg-final { scan-assembler-not "D4E" { target { ! comdat_group } } } }
++// { dg-final { scan-symbol {C1EO} } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone8-b.cc b/gcc/testsuite/g++.dg/opt/declone8-b.cc
+new file mode 100644
+index 00000000000..2cc2691e998
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone8-b.cc
+@@ -0,0 +1,8 @@
++// The DESIGNATED EMITTER for declone8.C, as declone6-b.cc is for declone6.C.
++// It sees the same `extern template' declaration and overrides it with an
++// explicit instantiation definition, so this is the TU that must publish the
++// clones -- and, because the cdtors are noclone and thunking is forced, the
++// unified body they branch to as well.
++#include "declone8.h"
++
++template struct B<int>;			// the override: emit them HERE
+diff --git a/gcc/testsuite/g++.dg/opt/declone8.C b/gcc/testsuite/g++.dg/opt/declone8.C
+new file mode 100644
+index 00000000000..f0771e81523
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone8.C
+@@ -0,0 +1,59 @@
++// PR c++/125359
++// The forced-thunking case: cdtors that cannot be cloned.
++//
++// This is declone6.C with the cdtors marked noclone.  That matters because it
++// is the one path on which the front end has no choice: declining to thunk
++// would send a non-copyable body down the ordinary clone path, which sorry()s.
++// So the thunks exist whatever the linkage decision turns out to be, and the
++// unified body they call must be emitted by whichever TU is designated to emit
++// the entity -- here the explicit instantiation definition in declone8-b.cc.
++//
++// The test is therefore that the program LINKS AND RUNS: a forced thunk whose
++// body nobody emits is exactly the link failure this PR is about.
++
++// { dg-do run }
++// { dg-options "-std=gnu++20 -Os -save-temps" }
++// { dg-additional-sources "declone8-b.cc" }
++
++#include "declone8.h"
++
++struct D : B<int>			// derived: uses B<int>::C2 (base-object ctor)
++{
++  D (int x) : B<int> (x) {}
++};
++
++B<int> *p;
++D *q;
++
++int
++main ()
++{
++  p = new B<int> (2);			// uses B<int>::C1 (complete-object ctor)
++  q = new D (5);
++  int r = !(p->n != 0 && q->n != 0 && b_probe != 0);
++  delete p;
++  delete q;
++  return r;
++}
++
++// This TU is not the emitter, so it must not define the unified body itself --
++// it refers to the one the emitter publishes.  The reference is what keeps the
++// test honest: if the forced path ever stopped thunking, this row would fail
++// rather than the test passing without exercising anything.
++// { dg-final { scan-assembler "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++
++// The designated emitter must publish the unified body, since the thunks in
++// every other TU branch to it.
++// { dg-final { scan-file declone8-b.s "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++// ... and the clones, which are what the ordinary callers reference.
++// { dg-final { scan-file declone8-b.s "_ZN1BIiEC1Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-file declone8-b.s "_ZN1BIiEC2Ei" { target { ! comdat_group } } } }
++
++// Over the whole program: the unified body is an implementation detail, so no
++// global definition of one survives the link even though a TU had to emit it.
++// nm's letter case is what carries that, so it is
++// restricted to Darwin, where hiding a definition does make it local.  A
++// wider selector would need an effective target that probes locality rather
++// than mere acceptance of the attribute: PE-COFF accepts it and applies it
++// to the export table, leaving the symbol global.
++// { dg-final { scan-symbol-not {[ \t][TW][ \t][^\n]*_Z[^\n]*[CD]4E} { target *-*-darwin* } } }
+diff --git a/gcc/testsuite/g++.dg/opt/declone8.h b/gcc/testsuite/g++.dg/opt/declone8.h
+new file mode 100644
+index 00000000000..d0421586770
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone8.h
+@@ -0,0 +1,31 @@
++// Shared "header" for declone8.C and declone8-b.cc; declone6.h with the cdtors
++// marked noclone, which is the only part that matters here.
++//
++// noclone makes tree_versionable_function_p false, so maybe_clone_body asks
++// maybe_thunk_body to thunk with force set: the ordinary clone path cannot be
++// used for such a function, because it would have to make multiple copies of a
++// body it is not allowed to copy, and sorry()s instead.  Thunking is therefore
++// compulsory here rather than an optimisation, and the unified body it branches
++// to has to come from somewhere.
++//
++// Shaped after std::basic_string
++
++template <typename T>
++struct B
++{
++  T n;
++
++  __attribute__((noclone)) constexpr B (T x) : n (x)
++  {
++    for (int i = 0; i < 16; i++)
++      n += (x ^ i) + (n >> 1);
++  }
++
++  __attribute__((noclone)) constexpr ~B () { n = 0; }
++};
++
++// The constant-expression use, before the declaration below.
++constexpr int b_probe = B<int> (1).n;
++
++// Only now: "do not instantiate the definitions here."
++extern template struct B<int>;
+diff --git a/gcc/testsuite/g++.dg/opt/declone9.C b/gcc/testsuite/g++.dg/opt/declone9.C
+new file mode 100644
+index 00000000000..fbf215259c0
+--- /dev/null
++++ b/gcc/testsuite/g++.dg/opt/declone9.C
+@@ -0,0 +1,26 @@
++// PR c++/125359
++// The source cannot name a unified body, so a visibility specified for the
++// class, as libstdc++ does for namespace std, applies only to the clones.
++
++// { dg-do compile }
++// { dg-options "-fdeclone-ctor-dtor" }
++// { dg-require-visibility "" }
++
++template <typename T>
++struct __attribute__((visibility ("default"))) B
++{
++  T n;
++  __attribute__((noinline)) B (T x) : n (x * 3 + 1) {}
++};
++
++struct D : B<int>			// uses B<int>::C2
++{
++  D (int x) : B<int> (x) {}
++};
++
++B<int> b (2);				// uses B<int>::C1
++D d (5);
++
++// { dg-final { scan-hidden "_ZN1BIiEC4Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-not-hidden "_ZN1BIiEC1Ei" { target { ! comdat_group } } } }
++// { dg-final { scan-not-hidden "_ZN1BIiEC2Ei" { target { ! comdat_group } } } }
+-- 
+2.56.1.windows.2
+
