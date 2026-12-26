@@ -12,6 +12,8 @@ url='https://www.somepackage.org/'
 msys2_repository_url='https://www.somepackage.org/'
 msys2_references=(
   'archlinux: somepackage'
+  'purl: pkg:cargo/package'
+  'purl: pkg:github/user/repo'
 )
 license=('spdx:LICENSE')
 makedepends=(
