@@ -49,5 +49,5 @@ check() {
 package() {
   make -C "build-${MSYSTEM}" install DESTDIR="${pkgdir}"
 
-  install -Dm644 "${_realname}-${pkgver}/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 "${_realname}-${pkgver}/LICENSE" -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
 }

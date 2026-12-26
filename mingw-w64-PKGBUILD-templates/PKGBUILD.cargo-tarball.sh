@@ -56,5 +56,5 @@ package() {
     --path . \
     --root "${pkgdir}${MINGW_PREFIX}"
 
-  install -Dm644 LICENSE "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 LICENSE -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
 }

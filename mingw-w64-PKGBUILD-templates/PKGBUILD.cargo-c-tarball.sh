@@ -69,5 +69,5 @@ package() {
   # Remove def file
   rm -f "${pkgdir}"${MINGW_PREFIX}/lib/*.def
 
-  install -Dm644 LICENSE "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 LICENSE -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
 }

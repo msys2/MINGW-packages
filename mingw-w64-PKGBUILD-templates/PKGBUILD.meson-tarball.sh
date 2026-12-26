@@ -56,5 +56,5 @@ check() {
 package() {
   meson install -C "build-${MSYSTEM}" --destdir "${pkgdir}"
 
-  install -Dm644 "${_realname}-${pkgver}/COPYING" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/COPYING"
+  install -Dm644 "${_realname}-${pkgver}/COPYING" -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
 }
