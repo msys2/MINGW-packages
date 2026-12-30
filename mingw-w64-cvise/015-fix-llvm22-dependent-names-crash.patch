@@ -1,0 +1,204 @@
+From 8e40ca8cbb8a7dea2fd9556da9fdb4724c43c245 Mon Sep 17 00:00:00 2001
+From: Oleg Tolmatcev <oleg.tolmatcev@gmail.com>
+Date: Wed, 30 Dec 2026 02:28:00 +0100
+Subject: [PATCH] clang_delta: fix crashes on dependent names with LLVM 22+
+
+LLVM 22 folded DependentTemplateSpecializationType into
+TemplateSpecializationType, so the latter can now have a dependent template
+name, e.g. "typename T::template rebind<int>", for which getAsTemplateDecl()
+returns null. Handle that instead of asserting or dereferencing null.
+
+Also, getDeclContextFromSpecifier() called getAsNamespaceAndPrefix() on
+specifiers of any kind, but it's only valid for namespaces. Take the prefix of a
+type specifier from the type.
+
+Fixes #505.
+---
+ clang_delta/CMakeLists.txt                    |  3 +++
+ ...SimplifyRecursiveTemplateInstantiation.cpp |  5 +++--
+ clang_delta/TemplateArgToInt.cpp              |  2 ++
+ clang_delta/TemplateNonTypeArgToInt.cpp       |  2 ++
+ clang_delta/Transformation.cpp                | 19 ++++++++++++++----
+ .../param-to-global/dependent_qualifier.cc    |  6 ++++++
+ .../dependent_qualifier.output                |  7 +++++++
+ .../dependent_template.cc                     |  4 ++++
+ clang_delta/tests/test_clang_delta.py         | 20 +++++++++++++++++++
+ 9 files changed, 62 insertions(+), 6 deletions(-)
+ create mode 100644 clang_delta/tests/param-to-global/dependent_qualifier.cc
+ create mode 100644 clang_delta/tests/param-to-global/dependent_qualifier.output
+ create mode 100644 clang_delta/tests/replace-dependent-name/dependent_template.cc
+
+diff --git a/clang_delta/CMakeLists.txt b/clang_delta/CMakeLists.txt
+index efc50f1e..217fd9d6 100644
+--- a/clang_delta/CMakeLists.txt
++++ b/clang_delta/CMakeLists.txt
+@@ -118,6 +118,8 @@ set(SOURCE_FILES
+   "/tests/local-to-global/unnamed_2.output"
+   "/tests/local-to-global/unnamed_3.c"
+   "/tests/local-to-global/unnamed_3.output"
++  "/tests/param-to-global/dependent_qualifier.cc"
++  "/tests/param-to-global/dependent_qualifier.output"
+   "/tests/param-to-global/macro.c"
+   "/tests/param-to-global/macro.output"
+   "/tests/reduce-array-dim/non-type-temp-arg.cpp"
+@@ -355,6 +357,7 @@ set(SOURCE_FILES
+   "/tests/rename-param/stuck.ii"
+   "/tests/rename-var/rename-var.c"
+   "/tests/rename-var/rename-var.output"
++  "/tests/replace-dependent-name/dependent_template.cc"
+   "/tests/replace-dependent-typedef/test1.cc"
+   "/tests/replace-dependent-typedef/test1.output"
+   "/tests/replace-dependent-typedef/test1.output2"
+diff --git a/clang_delta/SimplifyRecursiveTemplateInstantiation.cpp b/clang_delta/SimplifyRecursiveTemplateInstantiation.cpp
+index 58c06103..2ee122c5 100644
+--- a/clang_delta/SimplifyRecursiveTemplateInstantiation.cpp
++++ b/clang_delta/SimplifyRecursiveTemplateInstantiation.cpp
+@@ -165,9 +165,10 @@ void SimplifyRecursiveTemplateInstantiation::
+        const TemplateSpecializationTypeLoc &TLoc)
+ {
+   const TemplateDecl *ParentD = getTemplateDeclFromSpecLoc(ParentTLoc);
+-  TransAssert(ParentD && "NULL ParentD!");
+   const TemplateDecl *D = getTemplateDeclFromSpecLoc(TLoc);
+-  TransAssert(D && "NULL Decl!");
++  // Dependent template names have no decl.
++  if (!ParentD || !D)
++    return;
+   if (ParentD->getCanonicalDecl() != D->getCanonicalDecl())
+     return;
+   SpecTypeLocPair *P = new SpecTypeLocPair();
+diff --git a/clang_delta/TemplateArgToInt.cpp b/clang_delta/TemplateArgToInt.cpp
+index 4782c028..84bd3796 100644
+--- a/clang_delta/TemplateArgToInt.cpp
++++ b/clang_delta/TemplateArgToInt.cpp
+@@ -303,6 +303,8 @@ void TemplateArgToInt::handleTemplateSpecializationTypeLoc(
+     Ty->getAs<TemplateSpecializationType>();
+   TemplateName TplName = TST->getTemplateName();
+   const TemplateDecl *TplD = TplName.getAsTemplateDecl();
++  if (!TplD)
++    return;
+ 
+   TemplateParameterIdxSet *InvalidIdx =
+     DeclToParamIdx[dyn_cast<TemplateDecl>(TplD->getCanonicalDecl())];
+diff --git a/clang_delta/TemplateNonTypeArgToInt.cpp b/clang_delta/TemplateNonTypeArgToInt.cpp
+index 94f9928c..43f3da3b 100644
+--- a/clang_delta/TemplateNonTypeArgToInt.cpp
++++ b/clang_delta/TemplateNonTypeArgToInt.cpp
+@@ -197,6 +197,8 @@ void TemplateNonTypeArgToInt::handleTemplateSpecializationTypeLoc(
+     Ty->getAs<TemplateSpecializationType>();
+   TemplateName TplName = TST->getTemplateName();
+   const TemplateDecl *TplD = TplName.getAsTemplateDecl();
++  if (!TplD)
++    return;
+ 
+   TemplateParameterIdxSet *ValidIdx = 
+     DeclToParamIdx[dyn_cast<TemplateDecl>(TplD->getCanonicalDecl())];
+diff --git a/clang_delta/Transformation.cpp b/clang_delta/Transformation.cpp
+index 8fa2bc6e..88f05c36 100644
+--- a/clang_delta/Transformation.cpp
++++ b/clang_delta/Transformation.cpp
+@@ -689,8 +689,19 @@ const DeclContext *Transformation::getDeclContextFromSpecifier(
+   for (; NNS; NNS = NNS->getPrefix()) {
+     NestedNameSpecifier::SpecifierKind Kind = NNS->getKind();
+ #else
+-  for (NestedNameSpecifier CurNNS = *NNS; CurNNS;
+-       CurNNS = CurNNS.getAsNamespaceAndPrefix().Prefix) {
++  // getAsNamespaceAndPrefix() is only valid for namespaces. The prefix of a
++  // type is stored in the type itself.
++  auto GetPrefix = [](NestedNameSpecifier N) -> NestedNameSpecifier {
++    switch (N.getKind()) {
++      case NestedNameSpecifier::Kind::Namespace:
++        return N.getAsNamespaceAndPrefix().Prefix;
++      case NestedNameSpecifier::Kind::Type:
++        return N.getAsType()->getPrefix();
++      default:
++        return std::nullopt;
++    }
++  };
++  for (NestedNameSpecifier CurNNS = *NNS; CurNNS; CurNNS = GetPrefix(CurNNS)) {
+     NestedNameSpecifier *NNS = &CurNNS;
+     NestedNameSpecifier::Kind Kind = NNS->getKind();
+ #endif
+@@ -755,8 +766,8 @@ const CXXRecordDecl *Transformation::getBaseDeclFromTemplateSpecializationType(
+ {
+   TemplateName TplName = TSTy->getTemplateName();
+   TemplateDecl *TplD = TplName.getAsTemplateDecl();
+-  TransAssert(TplD && "Invalid TemplateDecl!");
+-  if (dyn_cast<TemplateTemplateParmDecl>(TplD)) {
++  // Dependent names, e.g. "typename T::template rebind<U>", have no decl.
++  if (!TplD || dyn_cast<TemplateTemplateParmDecl>(TplD)) {
+     return NULL;
+   }
+   NamedDecl *ND = TplD->getTemplatedDecl();
+diff --git a/clang_delta/tests/param-to-global/dependent_qualifier.cc b/clang_delta/tests/param-to-global/dependent_qualifier.cc
+new file mode 100644
+index 00000000..f017873f
+--- /dev/null
++++ b/clang_delta/tests/param-to-global/dependent_qualifier.cc
+@@ -0,0 +1,6 @@
++int foo(int a, int b) { return a + b; }
++template <class T> struct B {
++  static int h(int);
++  static int h(char);
++  int k(T t) { return B<T>::h(t); }
++};
+diff --git a/clang_delta/tests/param-to-global/dependent_qualifier.output b/clang_delta/tests/param-to-global/dependent_qualifier.output
+new file mode 100644
+index 00000000..0d9e1974
+--- /dev/null
++++ b/clang_delta/tests/param-to-global/dependent_qualifier.output
+@@ -0,0 +1,7 @@
++int foo_a;
++int foo( int b) { return foo_a + b; }
++template <class T> struct B {
++  static int h(int);
++  static int h(char);
++  int k(T t) { return B<T>::h(t); }
++};
+diff --git a/clang_delta/tests/replace-dependent-name/dependent_template.cc b/clang_delta/tests/replace-dependent-name/dependent_template.cc
+new file mode 100644
+index 00000000..344b910d
+--- /dev/null
++++ b/clang_delta/tests/replace-dependent-name/dependent_template.cc
+@@ -0,0 +1,4 @@
++template <class T> struct A {
++  typedef typename T::template rebind<int>::other type;
++  A<typename T::template rebind<int> > *p;
++};
+diff --git a/clang_delta/tests/test_clang_delta.py b/clang_delta/tests/test_clang_delta.py
+index 820f4eb2..440d1183 100644
+--- a/clang_delta/tests/test_clang_delta.py
++++ b/clang_delta/tests/test_clang_delta.py
+@@ -373,6 +373,12 @@ class TestClangDelta(unittest.TestCase):
+             '--transformation=local-to-global --counter=2',
+         )
+ 
++    def test_param_to_global_dependent_qualifier(self):
++        self.check_clang_delta(
++            'param-to-global/dependent_qualifier.cc',
++            '--transformation=param-to-global --counter=1',
++        )
++
+     def test_param_to_global_macro(self):
+         self.check_clang_delta('param-to-global/macro.c', '--transformation=param-to-global --counter=1')
+ 
+@@ -1099,6 +1105,20 @@ class TestClangDelta(unittest.TestCase):
+     def test_rename_var_rename_var(self):
+         self.check_clang_delta('rename-var/rename-var.c', '--transformation=rename-var --counter=1')
+ 
++    def test_dependent_template_name(self):
++        for transformation in (
++            'replace-dependent-name',
++            'simplify-recursive-template-instantiation',
++            'template-arg-to-int',
++            'template-non-type-arg-to-int',
++        ):
++            with self.subTest(transformation=transformation):
++                self.check_query_instances(
++                    'replace-dependent-name/dependent_template.cc',
++                    f'--query-instances={transformation}',
++                    'Available transformation instances: 0',
++                )
++
+     def test_replace_derived_class_replace_dependent_typedef_1_1(self):
+         self.check_clang_delta(
+             'replace-dependent-typedef/test1.cc',

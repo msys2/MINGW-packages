@@ -1,0 +1,97 @@
+From 969f191012d8ca32ad08ae08ae5baaddb1c09f13 Mon Sep 17 00:00:00 2001
+From: Oleg Tolmatcev <oleg.tolmatcev@gmail.com>
+Date: Wed, 30 Dec 2026 02:27:59 +0100
+Subject: [PATCH] clang_delta: fix callexpr-to-value crash on nested calls
+
+When rewriting all instances at once, the outer calls were replaced before the
+calls nested in their arguments. The inner replacements then used ranges inside
+already-replaced text, corrupting the rewrite buffer and eventually crashing in
+RewriteBuffer::ReplaceText().
+
+Rewrite in reverse order and restore the order of the hints afterwards, like
+replace-function-def-with-decl and remove-unused-function do.
+
+Fixes #504.
+---
+ clang_delta/CMakeLists.txt                        | 2 ++
+ clang_delta/CallExprToValue.cpp                   | 8 ++++++--
+ clang_delta/tests/callexpr-to-value/nested.c      | 5 +++++
+ clang_delta/tests/callexpr-to-value/nested.output | 5 +++++
+ clang_delta/tests/test_clang_delta.py             | 8 ++++++++
+ 5 files changed, 26 insertions(+), 2 deletions(-)
+ create mode 100644 clang_delta/tests/callexpr-to-value/nested.c
+ create mode 100644 clang_delta/tests/callexpr-to-value/nested.output
+
+diff --git a/clang_delta/CMakeLists.txt b/clang_delta/CMakeLists.txt
+index efc50f1e..17c3981c 100644
+--- a/clang_delta/CMakeLists.txt
++++ b/clang_delta/CMakeLists.txt
+@@ -48,6 +48,8 @@ set(SOURCE_FILES
+   "/tests/callexpr-to-value/macro1.output"
+   "/tests/callexpr-to-value/macro2.c"
+   "/tests/callexpr-to-value/macro2.output"
++  "/tests/callexpr-to-value/nested.c"
++  "/tests/callexpr-to-value/nested.output"
+   "/tests/callexpr-to-value/test1.c"
+   "/tests/callexpr-to-value/test1.output"
+   "/tests/callexpr-to-value/test2.c"
+diff --git a/clang_delta/CallExprToValue.cpp b/clang_delta/CallExprToValue.cpp
+index 9b983511..09091ff3 100644
+--- a/clang_delta/CallExprToValue.cpp
++++ b/clang_delta/CallExprToValue.cpp
+@@ -106,8 +106,12 @@ void CallExprToValue::HandleTranslationUnit(ASTContext &Ctx)
+   NamePostfix = NameQueryWrap->getMaxNamePostfix() + 1;
+ 
+   if (ToCounter == std::numeric_limits<int>::max()) {
+-    for (const auto &Inst : Instances)
+-      replaceCallExpr(Inst);
++    // Instances are collected in pre-order, so rewrite them backwards to handle
++    // nested calls before the calls enclosing them. Otherwise the inner ranges
++    // would refer to text that's already been replaced.
++    for (auto I = Instances.rbegin(), E = Instances.rend(); I != E; ++I)
++      replaceCallExpr(*I);
++    Hints->ReverseOrder();
+   } else {
+     replaceCallExpr(Instances[TransformationCounter - 1]);
+   }
+diff --git a/clang_delta/tests/callexpr-to-value/nested.c b/clang_delta/tests/callexpr-to-value/nested.c
+new file mode 100644
+index 00000000..2e9fb3ab
+--- /dev/null
++++ b/clang_delta/tests/callexpr-to-value/nested.c
+@@ -0,0 +1,5 @@
++int f(int);
++void g() {
++  f(f(f(f(1))));
++  f(f(f(f(1))));
++}
+diff --git a/clang_delta/tests/callexpr-to-value/nested.output b/clang_delta/tests/callexpr-to-value/nested.output
+new file mode 100644
+index 00000000..2a7ffe2f
+--- /dev/null
++++ b/clang_delta/tests/callexpr-to-value/nested.output
+@@ -0,0 +1,5 @@
++int f(int);
++void g() {
++  0;
++  0;
++}
+diff --git a/clang_delta/tests/test_clang_delta.py b/clang_delta/tests/test_clang_delta.py
+index 820f4eb2..a34c74e7 100644
+--- a/clang_delta/tests/test_clang_delta.py
++++ b/clang_delta/tests/test_clang_delta.py
+@@ -158,6 +158,14 @@ class TestClangDelta(unittest.TestCase):
+             end_index=1,
+         )
+ 
++    def test_callexpr_to_value_nested(self):
++        self.check_clang_delta_hints(
++            'callexpr-to-value/nested.c',
++            '--transformation=callexpr-to-value',
++            begin_index=None,
++            end_index=None,
++        )
++
+     def test_callexpr_to_value_test1(self):
+         self.check_clang_delta(
+             'callexpr-to-value/test1.c',

@@ -1,0 +1,61 @@
+From 873258b8cff07278a3ef80aa2a6b11afeba61338 Mon Sep 17 00:00:00 2001
+From: Oleg Tolmatcev <oleg.tolmatcev@gmail.com>
+Date: Wed, 30 Dec 2026 03:55:45 +0100
+Subject: [PATCH] Fix temporary directories being deleted while in use with
+ MSYS2 Python
+
+The janitor thread compares the paths returned by iterdir() with the paths of the
+known directories. When started from an MSYS2 shell, MSYS2 Python uses "/" as the
+path separator, but iterdir() returns paths like "C:/tmp/cvise-xyz\job0", so they
+never compared equal. As a result, all directories in use were deleted every 10
+seconds, leading to errors like "Can't find test.c -- did your interestingness
+test move it?".
+
+Construct the paths in the same way in both places.
+---
+ cvise/tests/test_fileutil.py | 16 ++++++++++++++++
+ cvise/utils/fileutil.py      |  4 +++-
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/cvise/tests/test_fileutil.py b/cvise/tests/test_fileutil.py
+index 50b4e40d..18450feb 100644
+--- a/cvise/tests/test_fileutil.py
++++ b/cvise/tests/test_fileutil.py
+@@ -70,6 +70,22 @@ def test_tmp_dir_mgr_janitor():
+         assert not garbage.exists()
+ 
+ 
++@patch('cvise.utils.fileutil.TmpDirManager.JANITOR_INTERVAL', 0.1)
++def test_tmp_dir_mgr_janitor_keeps_live_dirs():
++    with TmpDirManager() as mgr:
++        live = mgr.create_dir(prefix='dir')
++        (live / 'file').touch()
++        garbage = mgr.root / 'garbage'
++        garbage.mkdir()
++
++        for _ in range(100):
++            time.sleep(0.1)
++            if not garbage.exists():
++                break
++        assert not garbage.exists()
++        assert (live / 'file').exists()
++
++
+ def test_sanitize():
+     assert sanitize_for_file_name('Foo123') == 'Foo123'
+     assert sanitize_for_file_name('foo bar') == 'foo_bar'
+diff --git a/cvise/utils/fileutil.py b/cvise/utils/fileutil.py
+index f92e4be0..9134a49b 100644
+--- a/cvise/utils/fileutil.py
++++ b/cvise/utils/fileutil.py
+@@ -120,7 +120,9 @@ class TmpDirManager:
+     def _janitor_thread_main(self) -> None:
+         while not self._shutdown_event.is_set():
+             with self._lock:
+-                present: set[Path] = set(self.root.iterdir())
++                # Construct the paths the same way as in _do_create_dir(), so that they compare equal: the paths returned
++                # by iterdir() have mixed separators in MSYS2 Python.
++                present: set[Path] = {self.root / p.name for p in self.root.iterdir()}
+                 known: set[Path] = copy(self._dirs)
+ 
+             to_delete = present - known
