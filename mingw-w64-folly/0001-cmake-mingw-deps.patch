@@ -8,6 +8,9 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
   and weak symbols do not resolve against DLLs) and link dbghelp, which
   SignalHandlerWindows.cpp needs and FollyCompilerMSVC.cmake adds for MSVC
   only.
+  With BUILD_SHARED_LIBS=OFF use the static dependencies. Link the OpenSSL
+  and glog targets, not their paths: a static OpenSSL needs crypt32
+  and bcrypt too.
 * CMakeLists.txt: GCC on MinGW has no usable weak symbols.
 * CMakeLists.txt: new option FOLLY_MINGW_WIN32_THREADS (default ON for
   MinGW clang, unavailable with GCC whose libstdc++ is built on winpthreads):
@@ -18,7 +21,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
   TimekeeperTest, WindowTest were WINDOWS_DISABLED) and add the ones the
   upstream list misses (SemiFuture, Cleanup, ConversionOperator, Heap/
   ThreadWheel/Manual timekeeper).
-* FBBuildOptions.cmake: honour USE_STATIC_DEPS_ON_UNIX on MinGW as well.
+* FBBuildOptions.cmake: find static libraries only in a static MinGW build.
 * logging/example: link ws2_32.
 
 --- a/cmake/folly-config.cmake.in
@@ -54,7 +57,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
      set(FOLLY_BOOST_LINK_STATIC ON)
    else ()
      set(FOLLY_BOOST_LINK_STATIC OFF)
-@@ -102,214 +102,71 @@
+@@ -102,214 +102,78 @@
                   "FOLLY_FETCH_BOOST to fetch it.")
  endif ()
  
@@ -221,8 +224,10 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
 -    PROPERTY INTERFACE_INCLUDE_DIRECTORIES
 -             "$<BUILD_INTERFACE:${folly_glog_binary_dir}>"
 -             "$<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}>")
--  # folly's granular libraries name ${GLOG_LIBRARIES} in their EXPORTED_DEPS.
--  set(GLOG_LIBRARIES glog::glog)
++  list(APPEND FOLLY_LINK_LIBRARIES glog::glog)
++  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${GLOG_INCLUDE_DIR})
+   # folly's granular libraries name ${GLOG_LIBRARIES} in their EXPORTED_DEPS.
+   set(GLOG_LIBRARIES glog::glog)
 -  # A project built alongside folly gets FindGlog's variables from here. The
 -  # redirect that OVERRIDE_FIND_PACKAGE writes sets none of them, and the search
 -  # above left GLOG_INCLUDE_DIR NOTFOUND in the cache.
@@ -234,13 +239,15 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
 -set(GLOG_LIBRARIES glog::glog)
 -")
 -  set_property(GLOBAL APPEND PROPERTY FOLLY_BUILD_LOCAL_TARGETS glog glog::glog)
--endif ()
++endif()
++
++# Before libevent, whose config looks OpenSSL up. FindOpenSSL then also adds the
++# system libraries a static libcrypto needs to the OpenSSL targets.
++if (NOT BUILD_SHARED_LIBS)
++  set(OPENSSL_USE_STATIC_LIBS ON)
+ endif ()
 -set(FOLLY_HAVE_LIBGLOG ON)
 -list(APPEND FOLLY_LINK_LIBRARIES glog::glog)
-+  list(APPEND FOLLY_LINK_LIBRARIES glog::glog)
-+  list(APPEND FOLLY_INCLUDE_DIRECTORIES ${GLOG_INCLUDE_DIR})
-+  set(GLOG_LIBRARIES ${GLOG_LIBRARY})
-+endif()
  
 -find_package(LibEvent MODULE)
 -if (NOT LibEvent_FOUND)
@@ -318,17 +325,24 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
  set(FOLLY_HAVE_LIBZ ${ZLIB_FOUND})
  if (ZLIB_FOUND)
    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${ZLIB_INCLUDE_DIRS})
-@@ -465,7 +322,8 @@
+@@ -465,7 +329,15 @@
    # A parent project that found OpenSSL leaves OPENSSL_FOUND set here.
    set(OPENSSL_FOUND OFF)
  else ()
 -  find_package(OpenSSL 1.1.1 MODULE)
 +  find_package(OpenSSL CONFIG REQUIRED)
 +  message(STATUS "OpenSSL library: ${OPENSSL_LIBRARIES}")
++  # FindOpenSSL gives a static libcrypto ws2_32 and crypt32, but not bcrypt.
++  if (WIN32 AND OPENSSL_USE_STATIC_LIBS)
++    set_property(TARGET OpenSSL::Crypto APPEND
++                 PROPERTY INTERFACE_LINK_LIBRARIES bcrypt)
++  endif ()
++  # The targets carry the dependencies of a static OpenSSL, the paths do not.
++  set(OPENSSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
  endif ()
  # FOLLY_HAVE_OPENSSL decides which libraries are built. Only a system copy
  # reaches folly's export set, so only then does a consumer have to find it.
-@@ -500,9 +358,16 @@
+@@ -500,9 +372,16 @@
    list(REMOVE_ITEM CMAKE_REQUIRED_LIBRARIES ${ZLIB_LIBRARIES})
  endif ()
  
@@ -348,7 +362,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${BZIP2_INCLUDE_DIRS})
  endif ()
  folly_add_external_library(bz2 LIBRARIES ${BZIP2_LIBRARIES})
-@@ -514,23 +379,38 @@
+@@ -514,23 +393,43 @@
  endif ()
  folly_add_external_library(lzma LIBRARIES ${LIBLZMA_LIBRARIES})
  
@@ -370,8 +384,13 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
  folly_add_external_library(lz4 LIBRARIES ${LZ4_LIBRARY})
  
 -find_package(Zstd MODULE)
-+find_package(ZSTD CONFIG COMPONENTS zstd::libzstd)
-+set(ZSTD_LIBRARY zstd::libzstd)
++if(BUILD_SHARED_LIBS)
++  find_package(ZSTD CONFIG COMPONENTS zstd::libzstd)
++  set(ZSTD_LIBRARY zstd::libzstd)
++else()
++  find_package(ZSTD CONFIG COMPONENTS zstd::libzstd_static)
++  set(ZSTD_LIBRARY zstd::libzstd_static)
++endif()
  set(FOLLY_HAVE_LIBZSTD ${ZSTD_FOUND})
  if (ZSTD_FOUND)
    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${ZSTD_INCLUDE_DIR})
@@ -394,7 +413,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
    list(APPEND FOLLY_INCLUDE_DIRECTORIES ${SNAPPY_INCLUDE_DIR})
  endif ()
  folly_add_external_library(snappy LIBRARIES ${SNAPPY_LIBRARY})
-@@ -556,6 +436,24 @@
+@@ -556,6 +455,24 @@
  list(APPEND FOLLY_LINK_LIBRARIES ${CMAKE_DL_LIBS})
  list(APPEND CMAKE_REQUIRED_LIBRARIES ${CMAKE_DL_LIBS})
  
@@ -419,7 +438,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
  if (PYTHON_EXTENSIONS)
    find_package(
      Python3
-@@ -586,7 +484,12 @@
+@@ -586,7 +503,12 @@
  endif ()
  folly_add_external_library(backtrace LIBRARIES ${folly_backtrace_libraries})
  
@@ -436,8 +455,8 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -180,12 +180,29 @@
- 
- include(GNUInstallDirs)
+ # https://gitlab.kitware.com/cmake/cmake/-/issues/18580#note_1405108
+ string(REGEX REPLACE "(.)" "\\\\\\1" FOLLY_DIR_REGEX_ESCAPED "${FOLLY_DIR}")
  
 -set(CMAKE_THREAD_PREFER_PTHREAD ON)
 -set(THREADS_PREFER_PTHREAD_FLAG ON)
@@ -481,7 +500,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
  configure_file(
    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/folly-config.h.cmake
    ${CMAKE_CURRENT_BINARY_DIR}/folly/folly-config.h
-@@ -1098,10 +1118,37 @@
+@@ -1112,10 +1132,37 @@
      Benchmark.cpp
      TEST
      futures_future_test
@@ -520,7 +539,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
      futures_header_compile_test
      SOURCES
      HeaderCompileTest.cpp
-@@ -1157,7 +1204,6 @@
+@@ -1171,7 +1218,6 @@
      ThenTest.cpp
      TEST
      futures_timekeeper_test
@@ -528,7 +547,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
      SOURCES
      TimekeeperTest.cpp
      TEST
-@@ -1190,7 +1236,6 @@
+@@ -1204,7 +1250,6 @@
      WillEqualTest.cpp
      TEST
      futures_window_test
@@ -559,7 +578,7 @@ Build folly on MinGW-w64 against the MSYS2 packaged dependencies.
    mark_as_advanced(USE_STATIC_DEPS_ON_UNIX)
  
 -  if(UNIX AND USE_STATIC_DEPS_ON_UNIX)
-+  if((UNIX OR MINGW) AND USE_STATIC_DEPS_ON_UNIX)
++  if((UNIX AND USE_STATIC_DEPS_ON_UNIX) OR (MINGW AND NOT BUILD_SHARED_LIBS))
      SET(CMAKE_FIND_LIBRARY_SUFFIXES ".a" PARENT_SCOPE)
    endif()
  

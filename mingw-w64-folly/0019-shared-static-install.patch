@@ -1,0 +1,161 @@
+Allow a shared and a static folly in the same prefix.
+
+Both builds installed folly-targets.cmake, so the second one replaced the
+first, and folly-config.cmake described only the build it came from.
+
+* CMakeLists.txt: export the targets to folly-shared-targets.cmake or
+  folly-static-targets.cmake, as BUILD_SHARED_LIBS says.
+* cmake/folly-config.cmake.in: load one of them, as the configs of ng-log,
+  fmt and Snappy do: by the shared or static component, folly_SHARED_LIBS or
+  BUILD_SHARED_LIBS. Unlike those, default to the shared folly when none is
+  set, which is what the package provided so far. Look the dependencies up as
+  the same kind, and give a static OpenSSL the bcrypt that FindOpenSSL leaves
+  out. The file is now the same in both builds.
+* cmake/folly-config.cmake.in: drop find_dependency(sodium). libsodium has no
+  CMake config, so find_package(folly) always failed, and the targets link
+  libsodium by its path.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -470,12 +470,20 @@
+   DESTINATION ${CMAKE_INSTALL_DIR}
+   COMPONENT dev
+ )
++# One targets file per kind of library, so that a shared and a static build can
++# be installed into the same prefix. folly-config.cmake selects one of them and
++# is the same in both builds.
++if (BUILD_SHARED_LIBS)
++  set(folly_targets_file folly-shared-targets.cmake)
++else ()
++  set(folly_targets_file folly-static-targets.cmake)
++endif ()
+ install(
+   EXPORT
+   folly
+   DESTINATION ${CMAKE_INSTALL_DIR}
+   NAMESPACE Folly::
+-  FILE folly-targets.cmake
++  FILE ${folly_targets_file}
+   COMPONENT dev
+ )
+ 
+--- a/cmake/folly-config.cmake.in
++++ b/cmake/folly-config.cmake.in
+@@ -20,9 +20,58 @@
+ # folly's prefix directory in the FOLLY_PREFIX_DIR variable
+ set(FOLLY_PREFIX_DIR "${PACKAGE_PREFIX_DIR}")
+ 
++# A shared and a static folly can be installed side by side. Both provide the
++# same Folly:: targets, so a project uses one of them. In order of preference:
++#  - find_package(folly COMPONENTS shared) or (folly COMPONENTS static)
++#  - folly_SHARED_LIBS, if set
++#  - BUILD_SHARED_LIBS, if set, and shared otherwise. If only the other kind is
++#    installed, that one is used.
++set(_folly_shared_targets "${FOLLY_CMAKE_DIR}/folly-shared-targets.cmake")
++set(_folly_static_targets "${FOLLY_CMAKE_DIR}/folly-static-targets.cmake")
++if("shared" IN_LIST ${CMAKE_FIND_PACKAGE_NAME}_FIND_COMPONENTS AND
++   "static" IN_LIST ${CMAKE_FIND_PACKAGE_NAME}_FIND_COMPONENTS)
++  set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE
++    "folly's `shared` and `static` components are mutually exclusive.")
++  set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
++  return()
++elseif("shared" IN_LIST ${CMAKE_FIND_PACKAGE_NAME}_FIND_COMPONENTS)
++  set(_folly_kind shared)
++elseif("static" IN_LIST ${CMAKE_FIND_PACKAGE_NAME}_FIND_COMPONENTS)
++  set(_folly_kind static)
++elseif(DEFINED folly_SHARED_LIBS)
++  if(folly_SHARED_LIBS)
++    set(_folly_kind shared)
++  else()
++    set(_folly_kind static)
++  endif()
++elseif(EXISTS "${_folly_shared_targets}" AND
++       (NOT DEFINED BUILD_SHARED_LIBS OR BUILD_SHARED_LIBS OR
++        NOT EXISTS "${_folly_static_targets}"))
++  set(_folly_kind shared)
++else()
++  set(_folly_kind static)
++endif()
++if(NOT EXISTS "${_folly_${_folly_kind}_targets}")
++  set(${CMAKE_FIND_PACKAGE_NAME}_NOT_FOUND_MESSAGE
++    "The ${_folly_kind} folly was requested but is not installed.")
++  set(${CMAKE_FIND_PACKAGE_NAME}_FOUND FALSE)
++  return()
++endif()
++
++# The dependencies have to be of the kind this folly was built with, whatever
++# BUILD_SHARED_LIBS says: their headers differ (dllimport), and a shared folly
++# with a static copy of, say, its logging library would have the state twice.
++if(_folly_kind STREQUAL "static")
++  set(LIBEVENT_STATIC_LINK ON)
++  set(OPENSSL_USE_STATIC_LIBS ON)
++  set(ZLIB_USE_STATIC_LIBS ON)
++else()
++  set(LIBEVENT_STATIC_LINK OFF)
++endif()
++
+ # Find glog before loading targets, since targets reference the glog::glog target
+ if(NOT TARGET glog::glog)
+-  find_package(Glog QUIET)
++  find_package(glog CONFIG QUIET OPTIONAL_COMPONENTS ${_folly_kind})
+ endif()
+ 
+ # Likewise for gflags, which the targets name when folly built it as a
+@@ -37,6 +86,11 @@
+ # export set does name.
+ if(@FOLLY_OPENSSL_SYSTEM@)
+   find_dependency(OpenSSL)
++  # FindOpenSSL gives a static libcrypto ws2_32 and crypt32, but not bcrypt.
++  if(WIN32 AND _folly_kind STREQUAL "static")
++    set_property(TARGET OpenSSL::Crypto APPEND
++      PROPERTY INTERFACE_LINK_LIBRARIES bcrypt)
++  endif()
+ endif()
+ if(NOT TARGET event_core_static AND NOT TARGET event_core_shared)
+   find_package(Libevent QUIET)
+@@ -47,20 +101,20 @@
+ set(THREADS_PREFER_PTHREAD_FLAG ON)
+ find_dependency(Threads)
+ 
+-# Include the folly-targets.cmake file, which is generated from our CMake rules
++# Include the targets file, which is generated from our CMake rules
+ if (NOT TARGET Folly::folly)
+-  include("${FOLLY_CMAKE_DIR}/folly-targets.cmake")
++  include("${_folly_${_folly_kind}_targets}")
+ endif()
+ 
+ # Set FOLLY_LIBRARIES from our Folly::folly target
+ set(FOLLY_LIBRARIES Folly::folly)
+ 
+ # Find folly's dependencies
+-find_dependency(fmt CONFIG)
++find_dependency(fmt CONFIG OPTIONAL_COMPONENTS ${_folly_kind})
+ find_dependency(FastFloat CONFIG)
+ set(GFLAGS_USE_TARGET_NAMESPACE ON)
+ find_dependency(gflags CONFIG)
+-find_dependency(glog CONFIG)
++find_dependency(glog CONFIG OPTIONAL_COMPONENTS ${_folly_kind})
+ find_dependency(Libevent CONFIG)
+ find_dependency(ZLIB)
+ #find_dependency(BZip2 CONFIG)
+@@ -68,8 +122,7 @@
+   find_dependency(lz4 CONFIG)
+ endif()
+ find_dependency(zstd CONFIG)
+-find_dependency(Snappy CONFIG OPTIONAL_COMPONENTS @FOLLY_SNAPPY_COMPONENT@)
+-find_dependency(sodium)
++find_dependency(Snappy CONFIG OPTIONAL_COMPONENTS ${_folly_kind})
+ 
+ # Boost is optional, and only folly/cli's ProgramOptions and the libraries
+ # that need Boost.Regex link it: program_options if folly built the first and
+@@ -81,5 +134,9 @@
+ endif()
+ 
+ if (NOT folly_FIND_QUIETLY)
+-  message(STATUS "Found folly: ${FOLLY_PREFIX_DIR}")
++  message(STATUS "Found folly: ${FOLLY_PREFIX_DIR} (${_folly_kind})")
+ endif()
++
++unset(_folly_kind)
++unset(_folly_shared_targets)
++unset(_folly_static_targets)

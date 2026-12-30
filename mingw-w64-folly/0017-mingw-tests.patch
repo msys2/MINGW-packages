@@ -8,8 +8,6 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
 * StringToFloatBenchmark.cpp: _strtod_l is dllimport, not constexpr.
 * FileTest.cpp, FsUtilTest.cpp: libc++ has no ofstream(std::wstring); pass
   the path.
-* UninitializedMemoryHacksTest.cpp: libc++ 23 keeps vector's members in
-  std::__vector_layout.
 * heap_vector_types_test.cpp: libc++ 23 grows a vector through a copy of
   the allocator; share the allocation counter between copies.
 * lang/test/ExceptionTest.cpp: on Windows folly's terminate handler prints
@@ -18,6 +16,7 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
 * MallctlHelperTest.cpp: skip when jemalloc is not the allocator in use.
 * SocketFileDescriptorMapTest.cpp: MinGW's close() frees the socket handle
   value after a duplicate; skip if the value is not reused.
+* IndestructibleTest.cpp: std::mutex() is not constexpr in MinGW's libstdc++.
 * PThreadTest.cpp: skip when the key limit is above the test's bound
   (winpthreads allows 2^20 keys).
 --- a/folly/portability/SysTime.h
@@ -36,16 +35,16 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
    int tz_dsttime;
 --- a/folly/container/test/heap_vector_types_test.cpp
 +++ b/folly/container/test/heap_vector_types_test.cpp
-@@ -66,7 +66,7 @@
- template <typename T>
- struct CountingAllocator : std::allocator<T> {
+@@ -71,7 +71,7 @@
+   /* implicit */ CountingAllocator(const CountingAllocator<U>&) noexcept {}
+ 
    T* allocate(std::size_t n) {
 -    nAllocations += 1;
 +    *nAllocations += 1;
      return std::allocator<T>::allocate(n);
    }
    // std::vector may allocate via allocator_traits::allocate_at_least, which
-@@ -79,10 +79,12 @@
+@@ -84,10 +84,12 @@
    template <typename Base = std::allocator<T>>
      requires requires(Base& b, std::size_t n) { b.allocate_at_least(n); }
    auto allocate_at_least(std::size_t n) {
@@ -60,7 +59,7 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
  
    template <typename U>
    struct rebind {
-@@ -894,7 +896,7 @@
+@@ -899,7 +901,7 @@
    SetT::iterator it = a.begin();
    ASSERT_FALSE(it == a.end());
    EXPECT_EQ(it->count_, 20);
@@ -69,7 +68,7 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
  
    std::list<CountCopyCtor> v;
    for (int i = 0; i < 20; ++i) {
-@@ -902,7 +904,7 @@
+@@ -907,7 +909,7 @@
    }
    a.insert(v.begin(), v.end());
    check_invariant(a);
@@ -154,51 +153,6 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
      // Reset decay_time of arena 0 to 10 seconds.
      ssize_t decayTime = 10;
      EXPECT_NO_THROW(mallctlWrite(kDecayCmd, decayTime));
---- a/folly/memory/test/UninitializedMemoryHacksTest.cpp
-+++ b/folly/memory/test/UninitializedMemoryHacksTest.cpp
-@@ -396,6 +396,28 @@
- 
- namespace {
- 
-+std::size_t libraryVectorEndOffset(std::vector<char> const& v);
-+std::size_t libraryVectorEndOffset(std::vector<double> const& v);
-+
-+#if defined(_LIBCPP___VECTOR_LAYOUT_H)
-+// libc++ 23 keeps the members in std::__vector_layout, held as __layout_.
-+template <typename Vector, auto Layout, auto End>
-+struct LibraryVectorEnd {
-+  friend std::size_t libraryVectorEndOffset(Vector const& v) {
-+    return reinterpret_cast<char const*>(&((v.*Layout).*End)) -
-+        reinterpret_cast<char const*>(&v);
-+  }
-+};
-+
-+template struct LibraryVectorEnd<
-+    std::vector<char>,
-+    &std::vector<char>::__layout_,
-+    &std::__vector_layout<char, std::allocator<char>>::__end_>;
-+template struct LibraryVectorEnd<
-+    std::vector<double>,
-+    &std::vector<double>::__layout_,
-+    &std::__vector_layout<double, std::allocator<double>>::__end_>;
-+#else
- template <typename Vector, auto End>
- struct LibraryVectorEnd {
-   friend std::size_t libraryVectorEndOffset(Vector const& v) {
-@@ -404,12 +426,11 @@
-   }
- };
- 
--std::size_t libraryVectorEndOffset(std::vector<char> const& v);
--std::size_t libraryVectorEndOffset(std::vector<double> const& v);
- template struct LibraryVectorEnd<std::vector<char>, &std::vector<char>::__end_>;
- template struct LibraryVectorEnd<
-     std::vector<double>,
-     &std::vector<double>::__end_>;
-+#endif
- 
- // Offset of __end_ in folly's mirror, taken from an object rather than
- // offsetof, which warns when the allocator has state.
 --- a/folly/net/detail/test/SocketFileDescriptorMapTest.cpp
 +++ b/folly/net/detail/test/SocketFileDescriptorMapTest.cpp
 @@ -16,6 +16,8 @@
@@ -322,7 +276,7 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
  BENCHMARK(hardcoded_decimal_notation_STRTOFL_COPY, n) {
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -2349,7 +2349,10 @@
+@@ -2363,7 +2363,10 @@
      )
      find_library(FOLLY_JEMALLOC_LIB jemalloc)
      if (FOLLY_JEMALLOC_LIB)
@@ -334,3 +288,22 @@ Fix building and running the tests on MinGW-w64 (GCC and clang).
        target_link_libraries(memory_mallctl_helper_test PRIVATE ${FOLLY_JEMALLOC_LIB})
      endif()
    endif()
+--- a/folly/test/IndestructibleTest.cpp
++++ b/folly/test/IndestructibleTest.cpp
+@@ -669,10 +669,12 @@
+ }
+ #endif
+ 
+-#if !defined(_MSVC_STL_VERSION) ||                  \
+-    defined(_ENABLE_CONSTEXPR_MUTEX_CONSTRUCTOR) || \
+-    (_MSVC_STL_UPDATE >= 202402L &&                 \
+-     !defined(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR))
++// std::mutex() is not constexpr in MinGW's libstdc++.
++#if !(defined(__MINGW32__) && defined(__GLIBCXX__)) &&  \
++    (!defined(_MSVC_STL_VERSION) ||                     \
++     defined(_ENABLE_CONSTEXPR_MUTEX_CONSTRUCTOR) ||    \
++     (_MSVC_STL_UPDATE >= 202402L &&                    \
++      !defined(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)))
+ TEST_F(IndestructibleTest, constexpr_mutex) {
+   static constexpr ConstexprIndestructible<std::mutex> mtx{};
+   std::lock_guard<std::mutex> lock(*mtx);
