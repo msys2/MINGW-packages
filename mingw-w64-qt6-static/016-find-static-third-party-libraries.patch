@@ -1,0 +1,260 @@
+Find static third party libraries and their dependencies
+
+004 makes the build of Qt itself prefer static libraries, but projects using the
+installed Qt search its third party dependencies with their own settings and link the
+DLL import libraries. Search static libraries during these lookups only.
+
+Take the dependencies of OpenSSL, FreeType, harfbuzz, libtiff and libwebp from pkg-config.
+harfbuzz and libwebp themselves also come from pkg-config, their CMake config files name
+the DLLs. The build of Qt has to be configured with -DPKG_CONFIG_ARGN=--static.
+
+The CMake config file of D-Bus names the DLL and does not set the variables checked by
+FindWrapDBus1, so WrapDBus1 was never found and Qt6DBusDependencies.cmake did not list it.
+Use libdbus-1.a and add its system libraries, which dbus-1.pc does not list.
+
+Do the same for protobuf: qtprotobufgen and qtgrpcgen were linked to its DLLs, and projects
+using Qt Protobuf or Qt GRPC got protobuf::libprotobuf as a DLL.
+
+Define PCRE2_STATIC and DBUS_STATIC_BUILD, otherwise the headers declare DLL imports.
+
+--- a/qtbase/cmake/FindWrapDBus1.cmake
++++ b/qtbase/cmake/FindWrapDBus1.cmake
+@@ -42,9 +42,27 @@
+ 
+ if(DBus1_FOUND)
+     set(WrapDBus1_FOUND 1)
++    # The DBus1 CMake config file names the DLL: use the static library instead. It also does not
++    # set the variables required below, without them Qt does not record this dependency of QtDBus.
++    find_library(QT_DBUS1_STATIC_LIBRARY NAMES libdbus-1.a)
++    mark_as_advanced(QT_DBUS1_STATIC_LIBRARY)
++    set(DBus1_LIBRARY "${QT_DBUS1_STATIC_LIBRARY}")
++    if(NOT DBus1_INCLUDE_DIR)
++        set(DBus1_INCLUDE_DIR "${DBus1_INCLUDE_DIRS}")
++    endif()
+ endif()
+ 
+ include(FindPackageHandleStandardArgs)
+ find_package_handle_standard_args(WrapDBus1 REQUIRED_VARS
+                                             DBus1_LIBRARY DBus1_INCLUDE_DIR WrapDBus1_FOUND
+                                             VERSION_VAR DBus1_VERSION)
++if(TARGET dbus-1)
++    set_target_properties(dbus-1 PROPERTIES
++        IMPORTED_IMPLIB "${DBus1_LIBRARY}"
++        IMPORTED_IMPLIB_RELEASE "${DBus1_LIBRARY}")
++    # dbus-1.pc lists neither the macro nor the system libraries needed by the static library.
++    set_property(TARGET dbus-1 APPEND PROPERTY
++                 INTERFACE_COMPILE_DEFINITIONS DBUS_STATIC_BUILD)
++    set_property(TARGET dbus-1 PROPERTY
++                 INTERFACE_LINK_LIBRARIES ws2_32 iphlpapi dbghelp)
++endif()
+--- a/qtbase/cmake/FindWrapOpenSSL.cmake
++++ b/qtbase/cmake/FindWrapOpenSSL.cmake
+@@ -30,6 +30,14 @@
+ 
+     add_library(WrapOpenSSL::WrapOpenSSL INTERFACE IMPORTED)
+     target_link_libraries(WrapOpenSSL::WrapOpenSSL INTERFACE OpenSSL::SSL)
++    # FindOpenSSL does not know all dependencies of libcrypto.a.
++    find_package(PkgConfig QUIET)
++    if(PKG_CONFIG_FOUND)
++        pkg_check_modules(PC_QT_OPENSSL QUIET IMPORTED_TARGET openssl)
++        if(TARGET PkgConfig::PC_QT_OPENSSL)
++            target_link_libraries(WrapOpenSSL::WrapOpenSSL INTERFACE PkgConfig::PC_QT_OPENSSL)
++        endif()
++    endif()
+ endif()
+ 
+ include(FindPackageHandleStandardArgs)
+--- a/qtbase/cmake/FindWrapSystemFreetype.cmake
++++ b/qtbase/cmake/FindWrapSystemFreetype.cmake
+@@ -48,6 +48,15 @@
+     add_library(WrapSystemFreetype::WrapSystemFreetype INTERFACE IMPORTED)
+     target_link_libraries(WrapSystemFreetype::WrapSystemFreetype
+                           INTERFACE "${__freetype_target_name}")
++    # FindFreetype does not know the dependencies of libfreetype.a.
++    find_package(PkgConfig QUIET)
++    if(PKG_CONFIG_FOUND)
++        pkg_check_modules(PC_QT_FREETYPE QUIET IMPORTED_TARGET freetype2)
++        if(TARGET PkgConfig::PC_QT_FREETYPE)
++            target_link_libraries(WrapSystemFreetype::WrapSystemFreetype
++                                  INTERFACE PkgConfig::PC_QT_FREETYPE)
++        endif()
++    endif()
+ endif()
+ unset(__freetype_target_name)
+ unset(__freetype_found)
+--- a/qtbase/cmake/FindWrapSystemHarfbuzz.cmake
++++ b/qtbase/cmake/FindWrapSystemHarfbuzz.cmake
+@@ -9,7 +9,8 @@
+ endif()
+ set(WrapSystemHarfbuzz_REQUIRED_VARS __harfbuzz_found)
+ 
+-find_package(harfbuzz ${${CMAKE_FIND_PACKAGE_NAME}_FIND_VERSION} QUIET)
++# The harfbuzz CMake config file names the DLL: use pkg-config for the static library.
++set(harfbuzz_FOUND FALSE)
+ 
+ # Gentoo has some buggy version of a harfbuzz Config file. Check if include paths are valid.
+ set(__harfbuzz_target_name "harfbuzz::harfbuzz")
+--- a/qtbase/cmake/FindWrapSystemPCRE2.cmake
++++ b/qtbase/cmake/FindWrapSystemPCRE2.cmake
+@@ -64,6 +64,8 @@
+         target_link_libraries(WrapSystemPCRE2::WrapSystemPCRE2 INTERFACE ${PCRE2_LIBRARIES})
+         target_include_directories(WrapSystemPCRE2::WrapSystemPCRE2 INTERFACE ${PCRE2_INCLUDE_DIRS})
+     endif()
++    # pcre2.h declares the functions as DLL imports without it.
++    target_compile_definitions(WrapSystemPCRE2::WrapSystemPCRE2 INTERFACE PCRE2_STATIC)
+ endif()
+ unset(__pcre2_target_name)
+ unset(__pcre2_found)
+--- a/qtbase/cmake/QtPublicDependencyHelpers.cmake
++++ b/qtbase/cmake/QtPublicDependencyHelpers.cmake
+@@ -1,9 +1,41 @@
+ # Copyright (C) 2022 The Qt Company Ltd.
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
++# This Qt is static: its third party dependencies have to be static as well, whatever the
++# project using it searches by default. The previous settings are restored afterwards.
++macro(_qt_internal_begin_static_third_party_lookup)
++    # Creates the PKG_CONFIG_ARGN cache entry, so that --static below is not stored in it.
++    find_package(PkgConfig QUIET)
++    foreach(__qt_static_var IN ITEMS
++            CMAKE_FIND_LIBRARY_SUFFIXES PKG_CONFIG_ARGN OPENSSL_USE_STATIC_LIBS)
++        if(DEFINED ${__qt_static_var})
++            set(__qt_static_saved_${__qt_static_var} "${${__qt_static_var}}")
++        else()
++            unset(__qt_static_saved_${__qt_static_var})
++        endif()
++    endforeach()
++    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
++    list(APPEND PKG_CONFIG_ARGN "--static")
++    set(OPENSSL_USE_STATIC_LIBS ON)
++endmacro()
++
++macro(_qt_internal_end_static_third_party_lookup)
++    foreach(__qt_static_var IN ITEMS
++            CMAKE_FIND_LIBRARY_SUFFIXES PKG_CONFIG_ARGN OPENSSL_USE_STATIC_LIBS)
++        if(DEFINED __qt_static_saved_${__qt_static_var})
++            set(${__qt_static_var} "${__qt_static_saved_${__qt_static_var}}")
++        else()
++            unset(${__qt_static_var})
++        endif()
++        unset(__qt_static_saved_${__qt_static_var})
++    endforeach()
++    unset(__qt_static_var)
++endmacro()
++
+ # Note that target_dep_list does not accept a list of values, but a var name that contains the
+ # list of dependencies. See foreach block for reference.
+ macro(_qt_internal_find_third_party_dependencies target target_dep_list)
++    _qt_internal_begin_static_third_party_lookup()
+     foreach(__qt_${target}_target_dep IN LISTS ${target_dep_list})
+         list(GET __qt_${target}_target_dep 0 __qt_${target}_pkg)
+         list(GET __qt_${target}_target_dep 1 __qt_${target}_is_optional)
+@@ -39,6 +71,16 @@
+             endif()
+         endif()
+ 
++        # FindTIFF does not know the dependencies of libtiff.a.
++        if("${__qt_${target}_pkg}" STREQUAL "TIFF" AND TARGET TIFF::TIFF
++                AND PKG_CONFIG_FOUND AND NOT TARGET PkgConfig::PC_QT_TIFF)
++            pkg_check_modules(PC_QT_TIFF QUIET IMPORTED_TARGET libtiff-4)
++            if(TARGET PkgConfig::PC_QT_TIFF)
++                set_property(TARGET TIFF::TIFF APPEND PROPERTY
++                             INTERFACE_LINK_LIBRARIES PkgConfig::PC_QT_TIFF)
++            endif()
++        endif()
++
+         _qt_internal_get_package_components_id(
+             PACKAGE_NAME "${__qt_${target}_pkg}"
+             COMPONENTS ${__qt_${target}_components}
+@@ -71,6 +113,7 @@
+             endforeach()
+         endif()
+     endforeach()
++    _qt_internal_end_static_third_party_lookup()
+ endmacro()
+ 
+ # Note that target_dep_list does not accept a list of values, but a var name that contains the
+--- a/qtimageformats/cmake/FindWrapWebP.cmake
++++ b/qtimageformats/cmake/FindWrapWebP.cmake
+@@ -15,15 +15,16 @@
+     return()
+ endif()
+ 
+-find_package(WebP QUIET)
+-if(TARGET WebP::webp AND TARGET WebP::webpdemux AND TARGET WebP::libwebpmux)
++# The WebP CMake config file names the DLLs: use pkg-config for the static libraries.
++find_package(PkgConfig QUIET)
++pkg_check_modules(PC_QT_WEBP QUIET IMPORTED_TARGET libwebpmux libwebpdemux libwebp)
++if(TARGET PkgConfig::PC_QT_WEBP)
+     set(WrapWebP_FOUND ON)
+     add_library(WrapWebP::WrapWebP INTERFACE IMPORTED)
+-    target_link_libraries(WrapWebP::WrapWebP INTERFACE WebP::webp WebP::webpdemux WebP::libwebpmux)
++    target_link_libraries(WrapWebP::WrapWebP INTERFACE PkgConfig::PC_QT_WEBP)
+     return()
+ endif()
+ 
+-find_package(PkgConfig QUIET)
+ pkg_check_modules(PC_WebP libwebp)
+ pkg_check_modules(PC_WebPDemux libwebpdemux)
+ pkg_check_modules(PC_WebPMux libwebpmux)
+--- a/qtimageformats/src/imageformats/configure.cmake
++++ b/qtimageformats/src/imageformats/configure.cmake
+@@ -27,6 +27,16 @@
+     VCPKG_ADD_TO_FEATURE tiff
+     VCPKG_DEFAULT_FEATURES OFF
+ )
++# FindTIFF does not know the dependencies of libtiff.a.
++if(TARGET TIFF::TIFF)
++    find_package(PkgConfig QUIET)
++    if(PKG_CONFIG_FOUND)
++        pkg_check_modules(PC_QT_TIFF QUIET IMPORTED_TARGET GLOBAL libtiff-4)
++        if(TARGET PkgConfig::PC_QT_TIFF)
++            target_link_libraries(TIFF::TIFF INTERFACE PkgConfig::PC_QT_TIFF)
++        endif()
++    endif()
++endif()
+ # Threads::Threads might be brought in via a top-level CMakeLists.txt find_package dependency
+ # in which case if the system WebpConfig.cmake depends Threads, it shouldn't try to promote it to
+ # global to avoid a 'global promotion of a target in a different subdirectory' error.
+--- a/qtgrpc/cmake/FindWrapProtoc.cmake
++++ b/qtgrpc/cmake/FindWrapProtoc.cmake
+@@ -34,6 +34,39 @@
+     set(CMAKE_FIND_PACKAGE_PREFER_CONFIG ${__WrapProtoc_CMAKE_FIND_PACKAGE_PREFER_CONFIG_save})
+     unset(__WrapProtoc_CMAKE_FIND_PACKAGE_PREFER_CONFIG_save)
+ 
++    # The protobuf CMake config file names the DLLs: use the static libraries instead and take
++    # their dependencies (Abseil, utf8_range) from pkg-config.
++    find_package(PkgConfig QUIET)
++    find_library(QT_PROTOBUF_STATIC_LIBRARY NAMES libprotobuf.a)
++    find_library(QT_PROTOC_STATIC_LIBRARY NAMES libprotoc.a)
++    mark_as_advanced(QT_PROTOBUF_STATIC_LIBRARY QT_PROTOC_STATIC_LIBRARY)
++    if(PKG_CONFIG_FOUND AND QT_PROTOBUF_STATIC_LIBRARY AND QT_PROTOC_STATIC_LIBRARY
++            AND TARGET protobuf::libprotobuf AND TARGET protobuf::libprotoc)
++        if(NOT TARGET PkgConfig::PC_QT_PROTOBUF)
++            pkg_check_modules(PC_QT_PROTOBUF QUIET IMPORTED_TARGET GLOBAL protobuf)
++        endif()
++        if(TARGET PkgConfig::PC_QT_PROTOBUF)
++            set_target_properties(protobuf::libprotobuf PROPERTIES
++                IMPORTED_IMPLIB "${QT_PROTOBUF_STATIC_LIBRARY}"
++                IMPORTED_IMPLIB_RELEASE "${QT_PROTOBUF_STATIC_LIBRARY}"
++                INTERFACE_COMPILE_DEFINITIONS ""
++                INTERFACE_LINK_LIBRARIES PkgConfig::PC_QT_PROTOBUF)
++            set_target_properties(protobuf::libprotoc PROPERTIES
++                IMPORTED_IMPLIB "${QT_PROTOC_STATIC_LIBRARY}"
++                IMPORTED_IMPLIB_RELEASE "${QT_PROTOC_STATIC_LIBRARY}"
++                INTERFACE_COMPILE_DEFINITIONS "")
++            if(TARGET protobuf::libupb)
++                set_target_properties(protobuf::libupb PROPERTIES
++                    INTERFACE_LINK_LIBRARIES PkgConfig::PC_QT_PROTOBUF)
++                set_target_properties(protobuf::libprotoc PROPERTIES
++                    INTERFACE_LINK_LIBRARIES "protobuf::libupb;protobuf::libprotobuf")
++            else()
++                set_target_properties(protobuf::libprotoc PROPERTIES
++                    INTERFACE_LINK_LIBRARIES protobuf::libprotobuf)
++            endif()
++        endif()
++    endif()
++
+     if((protobuf_FOUND OR Protobuf_FOUND) AND TARGET protobuf::protoc)
+         get_target_property(__WrapProtoc_is_protoc_imported protobuf::protoc IMPORTED)
+         if(__WrapProtoc_is_protoc_imported)
