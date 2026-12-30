@@ -1,0 +1,510 @@
+Add `clang` as a supported toolchain for windows
+
+From: Yan-Jie Wang <yanjiewtw@gmail.com>
+
+
+---
+ make/autoconf/basic.m4                 |    2 +
+ make/autoconf/flags-cflags.m4          |   25 +++++++++-----
+ make/autoconf/flags-ldflags.m4         |    3 ++
+ make/autoconf/lib-std.m4               |    5 ++-
+ make/autoconf/libraries.m4             |    4 ++
+ make/autoconf/platform.m4              |    4 +-
+ make/autoconf/toolchain.m4             |    9 +++--
+ make/common/JdkNativeCompilation.gmk   |   16 ++++-----
+ make/common/MakeBase.gmk               |    2 +
+ make/common/modules/LauncherCommon.gmk |    3 ++
+ make/common/native/CompileFile.gmk     |   59 ++++++++++++++++++++------------
+ make/common/native/DebugSymbols.gmk    |   13 +++++--
+ make/common/native/Flags.gmk           |    3 ++
+ make/common/native/Link.gmk            |    6 ++-
+ make/common/native/Paths.gmk           |   30 +++++++++++-----
+ make/scripts/fixpath.sh                |    2 +
+ 16 files changed, 118 insertions(+), 68 deletions(-)
+
+diff --git a/make/autoconf/basic.m4 b/make/autoconf/basic.m4
+index 316bfc5037d..03d18b503d3 100644
+--- a/make/autoconf/basic.m4
++++ b/make/autoconf/basic.m4
+@@ -79,7 +79,7 @@ AC_DEFUN_ONCE([BASIC_SETUP_PATHS],
+     AC_MSG_ERROR([32-bit x86 builds are not supported])
+   fi
+ 
+-  if test "x$OPENJDK_TARGET_OS" = "xwindows"; then
++  if test "x$OPENJDK_BUILD_OS" = "xwindows"; then
+     BASIC_SETUP_PATHS_WINDOWS
+   fi
+ 
+diff --git a/make/autoconf/flags-cflags.m4 b/make/autoconf/flags-cflags.m4
+index 423654c..4438c98 100644
+--- a/make/autoconf/flags-cflags.m4
++++ b/make/autoconf/flags-cflags.m4
+@@ -195,7 +195,11 @@ AC_DEFUN([DEBUG_PREFIX_MAP_GCC_INCLUDE_PATHS],
+ AC_DEFUN([FLAGS_SETUP_WARNINGS],
+ [
+   # Set default value.
+-  WARNINGS_AS_ERRORS_DEFAULT=true
++  if test "x$OPENJDK_TARGET_OS" = xwindows && test "x$TOOLCHAIN_TYPE" != xmicrosoft; then
++    WARNINGS_AS_ERRORS_DEFAULT=false
++  else
++    WARNINGS_AS_ERRORS_DEFAULT=true
++  fi
+ 
+   UTIL_ARG_ENABLE(NAME: warnings-as-errors, DEFAULT: $WARNINGS_AS_ERRORS_DEFAULT,
+       RESULT: WARNINGS_AS_ERRORS,
+@@ -474,7 +478,12 @@ AC_DEFUN([FLAGS_SETUP_CFLAGS_HELPER],
+   elif test "x$OPENJDK_TARGET_OS" = xbsd; then
+     CFLAGS_OS_DEF_JDK="-D_ALLBSD_SOURCE"
+   elif test "x$OPENJDK_TARGET_OS" = xwindows; then
+-    CFLAGS_OS_DEF_JVM="-D_WINDOWS -DWIN32 -D_JNI_IMPLEMENTATION_"
++    # _WIN32_WINNT=0x0602 means access APIs for Windows 8 and above. See
++    # https://docs.microsoft.com/en-us/cpp/porting/modifying-winver-and-win32-winnt?view=msvc-170
++    OS_CFLAGS="-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0602 -D_WINDOWS -DWIN32 -D_WIN32 \
++        -D_CRT_DECLARE_NONSTDC_NAMES -D_CRT_NONSTDC_NO_WARNINGS -D_CRT_SECURE_NO_WARNINGS"
++    CFLAGS_OS_DEF_JDK="-DIAL"
++    CFLAGS_OS_DEF_JVM="-DNOMINMAX -D_JNI_IMPLEMENTATION_"
+   fi
+ 
+   CFLAGS_OS_DEF_JDK="$CFLAGS_OS_DEF_JDK -D$OPENJDK_TARGET_OS_UPPERCASE"
+@@ -521,13 +530,6 @@ AC_DEFUN([FLAGS_SETUP_CFLAGS_HELPER],
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE -D_REENTRANT"
+   elif test "x$TOOLCHAIN_TYPE" = xclang; then
+     ALWAYS_DEFINES_JVM="-D_GNU_SOURCE"
+-  elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+-    # _WIN32_WINNT=0x0602 means access APIs for Windows 8 and above. See
+-    # https://docs.microsoft.com/en-us/cpp/porting/modifying-winver-and-win32-winnt?view=msvc-170
+-    ALWAYS_DEFINES="-DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0602 \
+-        -D_CRT_DECLARE_NONSTDC_NAMES -D_CRT_NONSTDC_NO_WARNINGS -D_CRT_SECURE_NO_WARNINGS"
+-    ALWAYS_DEFINES_JDK="$ALWAYS_DEFINES -DWIN32 -DIAL"
+-    ALWAYS_DEFINES_JVM="$ALWAYS_DEFINES -DNOMINMAX"
+   fi
+ 
+   ##############################################################################
+@@ -585,6 +587,13 @@ AC_DEFUN([FLAGS_SETUP_CFLAGS_HELPER],
+       TOOLCHAIN_CFLAGS_JDK="-ffunction-sections -fsigned-char"
+     fi
+ 
++    if test "x$OPENJDK_TARGET_OS" = xwindows; then
++        TOOLCHAIN_CFLAGS_JVM="$TOOLCHAIN_CFLAGS_JVM -fms-extensions -Xclang -fasync-exceptions"
++        TOOLCHAIN_CXXFLAGS_JVM="$TOOLCHAIN_CFLAGS_JVM -fms-extensions -Xclang -fasync-exceptions"
++        TOOLCHAIN_CFLAGS_JDK="$TOOLCHAIN_CFLAGS_JDK -fms-extensions"
++        TOOLCHAIN_CXXFLAGS_JDK="$TOOLCHAIN_CFLAGS_JDK -fms-extensions"
++    fi
++
+     TOOLCHAIN_CFLAGS_JDK="$TOOLCHAIN_CFLAGS_JDK -fvisibility=hidden -fstack-protector"
+ 
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+diff --git a/make/autoconf/flags-ldflags.m4 b/make/autoconf/flags-ldflags.m4
+index ff10828..f04d47f 100644
+--- a/make/autoconf/flags-ldflags.m4
++++ b/make/autoconf/flags-ldflags.m4
+@@ -89,6 +89,10 @@ AC_DEFUN([FLAGS_SETUP_LDFLAGS_HELPER],
+         -Wl,-bernotok -Wl,-bcdtors:mbr::s -Wl,-bdatapsize:64k -Wl,-btextpsize:64k -Wl,-bstackpsize:64k"
+       BASIC_LDFLAGS_JVM_ONLY="$BASIC_LDFLAGS_JVM_ONLY -Wl,-lC_r -Wl,-bbigtoc"
+     fi
++    if test "x$OPENJDK_TARGET_OS" = xwindows; then
++      BASIC_LDFLAGS="-fuse-ld=lld"
++      BASIC_LDFLAGS_JVM_ONLY="-mwindows"
++    fi
+ 
+   elif test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
+     BASIC_LDFLAGS="-opt:ref"
+diff --git a/make/autoconf/lib-std.m4 b/make/autoconf/lib-std.m4
+index e470cdb..247bf97 100644
+--- a/make/autoconf/lib-std.m4
++++ b/make/autoconf/lib-std.m4
+@@ -44,10 +44,14 @@ AC_DEFUN_ONCE([LIB_SETUP_STD_LIBS],
+       [with_stdc__lib=default]
+   )
+ 
+-  if test "x$OPENJDK_TARGET_OS" = xlinux; then
++  if test "x$OPENJDK_TARGET_OS" = xlinux || \
++     (test "x$OPENJDK_TARGET_OS" = xwindows && test "x$TOOLCHAIN_TYPE" != xmircosoft); then
+     # Test if stdc++ can be linked statically.
+     AC_MSG_CHECKING([if static link of stdc++ is possible])
+     STATIC_STDCXX_FLAGS="-static-libstdc++ -static-libgcc"
++    if test "x$OPENJDK_TARGET_OS" = xwindows && test "x$TOOLCHAIN_TYPE" != xmircosoft; then
++        STATIC_STDCXX_FLAGS="$STATIC_STDCXX_FLAGS -Wl,-Bstatic -lpthread -Wl,-Bdynamic"
++    fi
+     AC_LANG_PUSH(C++)
+     OLD_LIBS="$LIBS"
+     LIBS="$STATIC_STDCXX_FLAGS"
+@@ -81,7 +85,7 @@ AC_DEFUN_ONCE([LIB_SETUP_STD_LIBS],
+   AC_SUBST(LIBCXX)
+ 
+   # Setup Windows runtime dlls
+-  if test "x$OPENJDK_TARGET_OS" = "xwindows"; then
++  if test "x$OPENJDK_TARGET_OS" = "xwindows" && test "$TOOLCHAIN_TYPE" = "xmicrosoft"; then
+     TOOLCHAIN_SETUP_VS_RUNTIME_DLLS
+   fi
+ ])
+diff --git a/make/autoconf/libraries.m4 b/make/autoconf/libraries.m4
+index 8dc3d55ed0c..d0954ef39ac 100644
+--- a/make/autoconf/libraries.m4
++++ b/make/autoconf/libraries.m4
+@@ -150,6 +150,10 @@ AC_DEFUN_ONCE([LIB_SETUP_LIBRARIES],
+     BASIC_JVM_LIBS="$BASIC_JVM_LIBS kernel32.lib user32.lib gdi32.lib winspool.lib \
+         comdlg32.lib advapi32.lib shell32.lib ole32.lib oleaut32.lib powrprof.lib uuid.lib \
+         ws2_32.lib winmm.lib version.lib psapi.lib"
++    if test "x$TOOLCHAIN_TYPE" != xmicrosoft; then
++      # Convert .lib names to -l names for non-MS toolchains
++      BASIC_JVM_LIBS=`echo $BASIC_JVM_LIBS | sed -E 's/([[^ ]]*)\.lib/-l\1/g'`
++    fi
+   fi
+   LIB_SETUP_JVM_LIBS(BUILD)
+   LIB_SETUP_JVM_LIBS(TARGET)
+diff --git a/make/autoconf/platform.m4 b/make/autoconf/platform.m4
+index 90d5d79..4a57e64 100644
+--- a/make/autoconf/platform.m4
++++ b/make/autoconf/platform.m4
+@@ -599,9 +599,9 @@ AC_DEFUN([PLATFORM_SETUP_LEGACY_VARS_HELPER],
+ 
+   # For historical reasons, the OS include directories have odd names.
+   OPENJDK_$1_OS_INCLUDE_SUBDIR="$OPENJDK_TARGET_OS"
+-  if test "x$OPENJDK_TARGET_OS" = "xwindows"; then
++  if test "x$OPENJDK_$1_OS" = "xwindows"; then
+     OPENJDK_$1_OS_INCLUDE_SUBDIR="win32"
+-  elif test "x$OPENJDK_TARGET_OS" = "xmacosx"; then
++  elif test "x$OPENJDK_$1_OS" = "xmacosx"; then
+     OPENJDK_$1_OS_INCLUDE_SUBDIR="darwin"
+   fi
+   AC_SUBST(OPENJDK_$1_OS_INCLUDE_SUBDIR)
+diff --git a/make/autoconf/toolchain.m4 b/make/autoconf/toolchain.m4
+index 8a08e86..98c6283 100644
+--- a/make/autoconf/toolchain.m4
++++ b/make/autoconf/toolchain.m4
+@@ -41,7 +41,7 @@ VALID_TOOLCHAINS_all="gcc clang microsoft"
+ VALID_TOOLCHAINS_linux="gcc clang"
+ VALID_TOOLCHAINS_macosx="clang"
+ VALID_TOOLCHAINS_aix="clang"
+-VALID_TOOLCHAINS_windows="microsoft"
++VALID_TOOLCHAINS_windows="microsoft clang"
+ 
+ # Toolchain descriptions
+ TOOLCHAIN_DESCRIPTION_clang="clang/LLVM"
+@@ -173,7 +173,11 @@ AC_DEFUN([TOOLCHAIN_SETUP_FILENAME_PATTERNS],
+   if test "x$OPENJDK_TARGET_OS" = xwindows; then
+     LIBRARY_PREFIX=
+     SHARED_LIBRARY_SUFFIX='.dll'
+-    STATIC_LIBRARY_SUFFIX='.lib'
++    if test "x$TOOLCHAIN_TYPE" = xmicrosoft; then
++      STATIC_LIBRARY_SUFFIX='.lib'
++    else
++      STATIC_LIBRARY_SUFFIX='.a'
++    fi
+     OBJ_SUFFIX='.obj'
+     EXECUTABLE_SUFFIX='.exe'
+   else
+@@ -720,14 +724,14 @@ AC_DEFUN_ONCE([TOOLCHAIN_DETECT_TOOLCHAIN_EXTRA],
+     # Setup the resource compiler (RC)
+     UTIL_LOOKUP_TOOLCHAIN_PROGS(RC, rc)
+     UTIL_LOOKUP_TOOLCHAIN_PROGS(DUMPBIN, dumpbin)
+-  fi
+-
+-  if test "x$OPENJDK_TARGET_OS" != xwindows; then
++  else
+     UTIL_LOOKUP_TOOLCHAIN_PROGS(STRIP, strip)
+     if test "x$TOOLCHAIN_TYPE" = xgcc; then
+       UTIL_LOOKUP_TOOLCHAIN_PROGS(NM, nm gcc-nm)
++      UTIL_LOOKUP_TOOLCHAIN_PROGS(RC, windres)
+     else
+       UTIL_LOOKUP_TOOLCHAIN_PROGS(NM, nm)
++      UTIL_LOOKUP_TOOLCHAIN_PROGS(RC, windres llvm-windres)
+     fi
+   fi
+ 
+diff --git a/make/common/JdkNativeCompilation.gmk b/make/common/JdkNativeCompilation.gmk
+index 29001e09bd0..c7043bf3048 100644
+--- a/make/common/JdkNativeCompilation.gmk
++++ b/make/common/JdkNativeCompilation.gmk
+@@ -30,7 +30,10 @@ ifeq ($(INCLUDE), true)
+ 
+ include NativeCompilation.gmk
+ 
+-ifeq ($(call isCompiler, gcc), true)
++ifeq ($(call isTargetOs, windows), true)
++  SetExecutableOrigin =
++  SetSharedLibraryOrigin =
++else ifeq ($(call isCompiler, gcc), true)
+   # --disable-new-dtags forces use of RPATH instead of RUNPATH for rpaths.
+   # This protects internal library dependencies within the JDK from being
+   # overridden using LD_LIBRARY_PATH. See JDK-8326891 for more information.
+@@ -64,9 +67,6 @@ else ifeq ($(call isCompiler, clang), true)
+           -Wl,-z,origin -Wl,-rpath,\$(DOLLAR)ORIGIN$1
+     endif
+   endif
+-else ifeq ($(call isCompiler, microsoft), true)
+-  SetExecutableOrigin =
+-  SetSharedLibraryOrigin =
+ else
+   $(error Unknown toolchain)
+ endif
+@@ -149,7 +149,7 @@ define ResolveLibPath
+   ifneq ($$($1_$2_MODULE), gtest)
+     ifneq ($$($1_$2_NAME), jvm)
+       # This is the common case
+-      ifeq ($$(call isTargetOs, windows), true)
++      ifeq ($$(call isCompiler, microsoft), true)
+         $1_$2_LIBPATH := $$(SUPPORT_OUTPUTDIR)/native/$$($1_$2_MODULE)/lib$$($1_$2_NAME)
+       else
+         ifeq ($(STATIC_LIBS), true)
+@@ -168,7 +168,7 @@ define ResolveLibPath
+       else
+         $1_$2_JVM_VARIANT_PATH := $(JVM_VARIANT_MAIN)
+       endif
+-      ifeq ($$(call isTargetOs, windows), true)
++      ifeq ($$(call isCompiler, microsoft), true)
+         ifeq ($(STATIC_LIBS), true)
+           $1_$2_LIBPATH := $$(HOTSPOT_OUTPUTDIR)/variant-$$($1_$2_JVM_VARIANT_PATH)/libjvm/objs/static
+         else
+@@ -185,7 +185,7 @@ define ResolveLibPath
+   else
+     # Special treatment for virtual module "gtest"
+     ifeq ($$($1_$2_NAME), jvm)
+-      ifeq ($$(call isTargetOs, windows), true)
++      ifeq ($$(call isCompiler, microsoft), true)
+         ifeq ($(STATIC_LIBS), true)
+           $1_$2_LIBPATH := $$(JVM_OUTPUTDIR)/gtest/objs/static
+         else
+@@ -244,7 +244,7 @@ define AddJdkLibrary
+   $1_EXTRA_HEADER_DIRS += $$($1_$2_MODULE):lib$$($1_$2_NAME)
+ 
+   ifneq ($(STATIC_LIBS), true)
+-    ifeq ($$(call isTargetOs, windows), true)
++    ifeq ($$(call isCompiler, microsoft), true)
+       ifeq ($$(filter -libpath:$$($1_$2_LIBPATH), $$($1_LDFLAGS)), )
+         $1_LDFLAGS += -libpath:$$($1_$2_LIBPATH)
+       endif
+diff --git a/make/common/MakeBase.gmk b/make/common/MakeBase.gmk
+index 45cc3c7..c27054f 100644
+--- a/make/common/MakeBase.gmk
++++ b/make/common/MakeBase.gmk
+@@ -262,7 +262,7 @@ endef
+ # On non-Windows platforms this instead does a copy, so that $2 can still be used
+ # as a depenendency of a make rule, instead of having to conditionally depend on
+ # $1 instead, based on the target platform.
+-ifeq ($(call isTargetOs, windows), true)
++ifeq ($(call isBuildOs, windows), true)
+   FixPath = \
+     $(strip $(subst \,\\, $(shell $(FIXPATH_BASE) print $(patsubst $(FIXPATH), , $1))))
+   FixPathFile = \
+diff --git a/make/common/modules/LauncherCommon.gmk b/make/common/modules/LauncherCommon.gmk
+index 8d45142..3dfc242 100644
+--- a/make/common/modules/LauncherCommon.gmk
++++ b/make/common/modules/LauncherCommon.gmk
+@@ -110,6 +110,9 @@ define SetupBuildLauncherBody
+   ifeq ($(call isTargetOs, windows), true)
+     ifeq ($$($1_WINDOWS_JAVAW), true)
+       $1_CFLAGS += -DJAVAW
++      ifeq ($(call isCompiler, clang gcc), true)
++        $1_LDFLAGS += -mwindows
++      endif
+     endif
+   endif
+ 
+diff --git a/make/common/native/CompileFile.gmk b/make/common/native/CompileFile.gmk
+index 10326d3066c..d2063d86b82 100644
+--- a/make/common/native/CompileFile.gmk
++++ b/make/common/native/CompileFile.gmk
+@@ -338,30 +338,43 @@ define CreateWindowsResourceFile
+     $1_RES_VARDEPS_FILE := $$(call DependOnVariable, $1_RES_VARDEPS, \
+         $$($1_RES).vardeps)
+ 
++    $1_RES_PREPROCESSOR_FLAGS = $$(subst \,\\,$$(call FixPath, \
++      $$(addprefix --preprocessor-arg=, $$(GENDEPS_FLAGS) \
++      $$(addsuffix .tmp, $$($1_RES_DEPS_FILE)) -MT $$@)))
+     $$($1_RES): $$($1_VERSIONINFO_RESOURCE) $$($1_RES_VARDEPS_FILE)
+-		$$(call LogInfo, Compiling resource $$(notdir $$($1_VERSIONINFO_RESOURCE)) (for $$($1_BASENAME)))
+-		$$(call MakeDir, $$(@D) $$($1_OBJECT_DIR))
+-		$$(call ExecuteWithLog, $$@, $$(call MakeCommandRelative, \
+-		    $$($1_RC) $$($1_RCFLAGS) $$($1_SYSROOT_CFLAGS) -Fo$$@ \
+-		    $$($1_VERSIONINFO_RESOURCE) 2>&1 ))
+-                # Windows RC compiler does not support -showIncludes, so we mis-use CL
+-                # for this. Filter out RC specific arguments that are unknown to CL.
+-                # For some unknown reason, in this case CL actually outputs the show
+-                # includes to stderr so need to redirect it to hide the output from the
+-                # main log.
+-		$$(call ExecuteWithLog, $$($1_RES_DEPS_FILE)$(OBJ_SUFFIX), \
+-		    $$($1_CC) $$(filter-out -l%, $$($1_RCFLAGS)) \
+-		        $$($1_SYSROOT_CFLAGS) -showIncludes -nologo -TC \
+-		        -Fo$$($1_RES_DEPS_FILE)$(OBJ_SUFFIX) -P -Fi$$($1_RES_DEPS_FILE).pp \
+-		        $$($1_VERSIONINFO_RESOURCE)) 2>&1 \
+-		    | $(TR) -d '\r' | $(GREP) -v -e "^Note: including file:" \
+-		        -e "^$$(notdir $$($1_VERSIONINFO_RESOURCE))$$$$" || test "$$$$?" = "1" ; \
+-		$(ECHO) $$($1_RES): \\ > $$($1_RES_DEPS_FILE) ; \
+-		$(SED) $(WINDOWS_SHOWINCLUDE_SED_PATTERN) $$($1_RES_DEPS_FILE)$(OBJ_SUFFIX).log \
+-		    >> $$($1_RES_DEPS_FILE) ; \
+-		$(ECHO) >> $$($1_RES_DEPS_FILE) ; \
+-		$(SED) $(DEPENDENCY_TARGET_SED_PATTERN) $$($1_RES_DEPS_FILE) \
+-		    > $$($1_RES_DEPS_TARGETS_FILE)
++	$$(call LogInfo, Compiling resource $$(notdir $$($1_VERSIONINFO_RESOURCE)) (for $$($1_BASENAME)))
++	$$(call MakeDir, $$(@D) $$($1_OBJECT_DIR))
++        ifeq ($(call isCompiler, microsoft), true)
++	  $$(call ExecuteWithLog, $$@, $$(call MakeCommandRelative, \
++	      $$($1_RC) $$($1_RCFLAGS) $$($1_SYSROOT_CFLAGS) -Fo$$@ \
++	      $$($1_VERSIONINFO_RESOURCE) 2>&1 ))
++          # Windows RC compiler does not support -showIncludes, so we mis-use CL
++          # for this. Filter out RC specific arguments that are unknown to CL.
++          # For some unknown reason, in this case CL actually outputs the show
++          # includes to stderr so need to redirect it to hide the output from the
++          # main log.
++	  $$(call ExecuteWithLog, $$($1_RES_DEPS_FILE)$(OBJ_SUFFIX), \
++	      $$($1_CC) $$(filter-out -l%, $$($1_RCFLAGS)) \
++	          $$($1_SYSROOT_CFLAGS) -showIncludes -nologo -TC \
++	          -Fo$$($1_RES_DEPS_FILE)$(OBJ_SUFFIX) -P -Fi$$($1_RES_DEPS_FILE).pp \
++	          $$($1_VERSIONINFO_RESOURCE)) 2>&1 \
++	          | $(TR) -d '\r' | $(GREP) -v -e "^Note: including file:" \
++	          -e "^$$(notdir $$($1_VERSIONINFO_RESOURCE))$$$$" || test "$$$$?" = "1" ; \
++	  $(ECHO) $$($1_RES): \\ > $$($1_RES_DEPS_FILE) ; \
++	  $(SED) $(WINDOWS_SHOWINCLUDE_SED_PATTERN) $$($1_RES_DEPS_FILE)$(OBJ_SUFFIX).log \
++	      >> $$($1_RES_DEPS_FILE) ; \
++	  $(ECHO) >> $$($1_RES_DEPS_FILE) ; \
++	  $(SED) $(DEPENDENCY_TARGET_SED_PATTERN) $$($1_RES_DEPS_FILE) \
++	      > $$($1_RES_DEPS_TARGETS_FILE)
++        else
++	  $$(call ExecuteWithLog, $$@, $$(call MakeCommandRelative, \
++	      $$($1_RC) $$($1_RES_PREPROCESSOR_FLAGS) \
++	      $$($1_RCFLAGS) $$($1_SYSROOT_CFLAGS) -o $$@ \
++	      -O coff $$($1_VERSIONINFO_RESOURCE) 2>&1 ))
++	  $$(call fix-deps-file, $$($1_RES_DEPS_FILE))
++	  $(SED) $(DEPENDENCY_TARGET_SED_PATTERN) $$($1_RES_DEPS_FILE) \
++	      > $$($1_RES_DEPS_TARGETS_FILE)
++        endif
+   endif
+ endef
+ 
+diff --git a/make/common/native/DebugSymbols.gmk b/make/common/native/DebugSymbols.gmk
+index 7f21fd8cbf3..7861ee66bab 100644
+--- a/make/common/native/DebugSymbols.gmk
++++ b/make/common/native/DebugSymbols.gmk
+@@ -64,10 +64,15 @@ define CreateDebugSymbols
+         endif
+ 
+         ifeq ($(call isTargetOs, windows), true)
+-          $1_EXTRA_LDFLAGS += -debug "-pdb:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).pdb" \
+-              "-map:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).map"
+-          ifeq ($(SHIP_DEBUG_SYMBOLS), public)
+-            $1_EXTRA_LDFLAGS += "-pdbstripped:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).stripped.pdb"
++          ifeq ($(call isCompiler, clang), true)
++            $1_EXTRA_LDFLAGS += -g "-Wl$(COMMA)--pdb=$$($1_SYMBOLS_DIR)/$$($1_BASENAME).pdb" \
++                "-Wl$(COMMA)--Xlink=-map:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).map"
++          else
++            $1_EXTRA_LDFLAGS += -debug "-pdb:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).pdb" \
++                "-map:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).map"
++            ifeq ($(SHIP_DEBUG_SYMBOLS), public)
++              $1_EXTRA_LDFLAGS += "-pdbstripped:$$($1_SYMBOLS_DIR)/$$($1_BASENAME).stripped.pdb"
++            endif
+           endif
+         endif
+ 
+diff --git a/make/common/native/Flags.gmk b/make/common/native/Flags.gmk
+index 6353b49..442e78e 100644
+--- a/make/common/native/Flags.gmk
++++ b/make/common/native/Flags.gmk
+@@ -243,6 +243,9 @@ define SetupLinkerFlags
+       $$($1_LDFLAGS_$(TOOLCHAIN_TYPE)) $$($1_LDFLAGS_$(TOOLCHAIN_TYPE)_$(OPENJDK_TARGET_OS))
+   $1_EXTRA_LIBS += $$($1_LIBS_$(OPENJDK_TARGET_OS_TYPE)) $$($1_LIBS_$(OPENJDK_TARGET_OS)) \
+       $$($1_LIBS_$(TOOLCHAIN_TYPE)) $$($1_LIBS_$(TOOLCHAIN_TYPE)_$(OPENJDK_TARGET_OS))
++  ifeq ($(call isCompiler, microsoft), false)
++    $1_EXTRA_LIBS := $$($1_EXTRA_LIBS:%.lib=-l%)
++  endif
+ endef
+ 
+ ################################################################################
+diff --git a/make/common/native/Link.gmk b/make/common/native/Link.gmk
+index 855e50bddfb..8258f5db464 100644
+--- a/make/common/native/Link.gmk
++++ b/make/common/native/Link.gmk
+@@ -57,7 +57,7 @@ else ifeq ($(call isCompiler, clang), true)
+   ifeq ($(call isTargetOs, macosx), true)
+     SetSharedLibraryName = \
+         -Wl,-install_name,@rpath/$1
+-  else ifeq ($(call isTargetOs, aix), true)
++  else ifeq ($(call isTargetOs, aix windows), true)
+     SetSharedLibraryName =
+   else
+     # Default works for linux, might work on other platforms as well.
+@@ -167,7 +167,7 @@ define CreateDynamicLibraryOrExecutable
+   $1_VARDEPS_FILE := $$(call DependOnVariable, $1_VARDEPS, \
+       $$($1_OBJECT_DIR)/$$($1_NOSUFFIX).vardeps)
+ 
+-  $1_TARGET_DEPS := $$($1_ALL_OBJS) $$($1_EXTRA_LINK_DEPS) $$($1_VARDEPS_FILE)
++  $1_TARGET_DEPS := $$($1_ALL_OBJS) $$($1_RES) $$($1_EXTRA_LINK_DEPS) $$($1_VARDEPS_FILE)
+ 
+   $$($1_TARGET): $$($1_TARGET_DEPS)
+         ifneq ($$($1_OBJ_FILE_LIST), )
+@@ -183,7 +183,7 @@ define CreateDynamicLibraryOrExecutable
+ 	    $$(if $$($1_LINK_OBJS_RELATIVE), $$(CD) $$(OUTPUTDIR) ; ) \
+ 	    $$($1_LD) $$($1_LDFLAGS) $$($1_EXTRA_LDFLAGS) \
+ 	        $$($1_SYSROOT_LDFLAGS) -o $$($1_TARGET) $$($1_LD_OBJ_ARG) \
+-	        $$($1_LIBS) $$($1_EXTRA_LIBS))
++	        $$($1_RES) $$($1_LIBS) $$($1_EXTRA_LIBS))
+         ifeq ($$($1_CREATE_DEBUGINFO), true)
+           ifeq ($(call isTargetOs, linux), true)
+             # This cannot be run separately since it updates the original target
+diff --git a/make/common/native/Paths.gmk b/make/common/native/Paths.gmk
+index bdb8828eb32..4cdc6ed11b7 100644
+--- a/make/common/native/Paths.gmk
++++ b/make/common/native/Paths.gmk
+@@ -36,6 +36,15 @@ ifeq ($(INCLUDE), true)
+ # that should be included in the compilation.
+ ################################################################################
+ 
++FIX_DEPS_FILE_SED_PATTERN :=
++ifeq ($(call isTargetOs, windows), true)
++  FIX_DEPS_FILE_SED_PATTERN += \
++    -e 's|\\|/|g' \
++    -e "s|$(subst \,/,$(WINENV_ROOT))||Ig" \
++    -e "s?([[:space:]]|^)([a-zA-Z]):/?\1$(WINENV_PREFIX)/\2/?g" \
++    -e 's|/[[:space:]]*$$$$|\\|g'
++endif
++
+ ################################################################################
+ # When absolute paths are not allowed in the output, and the compiler does not
+ # support any options to avoid it, we need to rewrite compile commands to use
+@@ -97,21 +106,22 @@ ifeq ($(REWRITE_PATHS_RELATIVE), true)
+   # that newline sequence as a separate variable and add the closing quote behind
+   # a comment.
+   sed_newline := \'$$'\n''#'
+-  define fix-deps-file
+-	$(SED) \
+-	    -e 's|\([^ ]\) \{1,\}\([^\\:]\)|\1 \\$(sed_newline) \2|g' \
+-	    $1.tmp \
+-	    | $(SED) \
+-	        -e 's|^\([ ]*\)\./|\1|' \
+-	        -e '/^[ ]*[^/ ]/s|^\([ ]*\)|\1$(WORKSPACE_ROOT)/|' \
+-	        > $1
+-  endef
++  FIX_DEPS_FILE_SED_PATTERN += \
++    -e 's|\([^ ]\) \{1,\}\([^\\:]\)|\1 \\$(sed_newline) \2|g' \
++    -e 's|^\([ ]*\)\./|\1|' \
++    -e '/^[ ]*[^/ ]/s|^\([ ]*\)|\1$(WORKSPACE_ROOT)/|'
+ else
+   # By default the MakeCommandRelative macro does nothing.
+   MakeCommandRelative = $1
++endif
+ 
+-  # No adjustment is needed.
++ifdef FIX_DEPS_FILE_SED_PATTERN
++  define fix-deps-file
++	$(SED) -E $(FIX_DEPS_FILE_SED_PATTERN) $1.tmp > $1
++  endef
++else
+   define fix-deps-file
++	# No adjustment is needed.
+ 	$(MV) $1.tmp $1
+   endef
+ endif
+diff --git a/make/scripts/fixpath.sh b/make/scripts/fixpath.sh
+index 78690f1..4e8b4af 100755
+--- a/make/scripts/fixpath.sh
++++ b/make/scripts/fixpath.sh
+@@ -393,7 +393,7 @@ function convert_at_file() {
+ 
+     while read line; do
+       convert_path "$line"
+-      echo "$result" >> $tempdir/atfile
++      echo "${result//'\'/'\\'}" >> $tempdir/atfile
+     done < $infile
+     convert_path "$tempdir/atfile"
+     result="@$result"

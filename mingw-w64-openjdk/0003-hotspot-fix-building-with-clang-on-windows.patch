@@ -1,0 +1,169 @@
+hotspot: Fix building with Clang on Windows
+
+From: Yan-Jie Wang <yanjiewtw@gmail.com>
+
+
+---
+ make/hotspot/gensrc/GensrcAdlc.gmk                 |    2 +-
+ make/hotspot/lib/CompileJvm.gmk                    |   10 +++++++---
+ src/hotspot/os/windows/os_windows.cpp              |    4 ++--
+ src/hotspot/share/runtime/os.cpp                   |    2 +-
+ src/hotspot/share/utilities/forbiddenFunctions.hpp |    4 ++++
+ .../share/utilities/globalDefinitions_gcc.hpp      |   10 ++++++----
+ 6 files changed, 21 insertions(+), 11 deletions(-)
+
+diff --git a/make/hotspot/gensrc/GensrcAdlc.gmk b/make/hotspot/gensrc/GensrcAdlc.gmk
+index 4cecc3070e7..fbbdec4774b 100644
+--- a/make/hotspot/gensrc/GensrcAdlc.gmk
++++ b/make/hotspot/gensrc/GensrcAdlc.gmk
+@@ -42,7 +42,7 @@ ifeq ($(call check-jvm-feature, compiler2), true)
+   else ifeq ($(call isBuildOs, aix), true)
+     ADLC_LDFLAGS += -m64
+     ADLC_CFLAGS := -fno-rtti -fexceptions -ffunction-sections -m64 -DAIX -mcpu=pwr8
+-  else ifeq ($(call isBuildOs, windows), true)
++  else ifeq ($(call isCompiler, microsoft), true)
+     ADLC_CFLAGS := -nologo -EHsc
+     ADLC_CFLAGS_WARNINGS := -W3 -D_CRT_SECURE_NO_WARNINGS
+   endif
+diff --git a/make/hotspot/lib/CompileJvm.gmk b/make/hotspot/lib/CompileJvm.gmk
+index 66ba18f..9b84e39 100644
+--- a/make/hotspot/lib/CompileJvm.gmk
++++ b/make/hotspot/lib/CompileJvm.gmk
+@@ -164,7 +164,11 @@ ifeq ($(call isTargetOs, windows), true)
+     WIN_EXPORT_FILE := $(JVM_OUTPUTDIR)/win-exports.def
+   endif
+ 
+-  JVM_LDFLAGS += -def:$(WIN_EXPORT_FILE)
++  ifeq ($(call isCompiler, microsoft), true)
++    JVM_LDFLAGS += -def:$(WIN_EXPORT_FILE)
++  else
++    JVM_LDFLAGS += -Wl,--output-def  -Wl,$(WIN_EXPORT_FILE)
++  endif
+ endif
+ 
+ ifeq ($(call isTargetOs, linux), true)
+@@ -248,7 +252,7 @@ $(eval $(call SetupJdkLibrary, BUILD_LIBJVM, \
+     PRECOMPILED_HEADER_EXCLUDE := $(JVM_PRECOMPILED_HEADER_EXCLUDE), \
+ ))
+ 
+-ifeq ($(call isTargetOs, windows), true)
++ifeq ($(call isCompiler, microsoft), true)
+   # The following lines create a list of vftable symbols to be filtered out of
+   # the symbol file. Removing this line causes the linker to complain about too
+   # many (> 64K) symbols, so the _guess_ is that this line is here to keep down
+@@ -292,7 +296,7 @@ $(ABSTRACT_VM_VERSION_OBJ): $(filter-out $(ABSTRACT_VM_VERSION_OBJ), \
+     $(BUILD_LIBJVM_TARGET_DEPS))
+ 
+ ifneq ($(GENERATE_COMPILE_COMMANDS_ONLY), true)
+-  ifeq ($(call isTargetOs, windows), true)
++  ifeq ($(call isCompiler, microsoft), true)
+     # It doesn't matter which jvm.lib file gets exported, but we need
+     # to pick just one.
+     ifeq ($(JVM_VARIANT), $(JVM_VARIANT_MAIN))
+diff --git a/src/hotspot/os/windows/os_windows.cpp b/src/hotspot/os/windows/os_windows.cpp
+index 7567dff..d898aaa 100644
+--- a/src/hotspot/os/windows/os_windows.cpp
++++ b/src/hotspot/os/windows/os_windows.cpp
+@@ -1490,7 +1490,7 @@ void  os::dll_unload(void *lib) {
+ 
+ void* os::dll_lookup(void *lib, const char *name) {
+   ::SetLastError(0); // Clear old pending errors
+-  void* ret = ::GetProcAddress((HMODULE)lib, name);
++  void* ret = (void*) ::GetProcAddress((HMODULE)lib, name);
+   if (ret == nullptr) {
+     char buf[512];
+     if (os::lasterror(buf, sizeof(buf)) > 0) {
+@@ -1501,7 +1501,7 @@ void* os::dll_lookup(void *lib, const char *name) {
+ }
+ 
+ void* os::lookup_function(const char* name) {
+-  return ::GetProcAddress(nullptr, name);
++  return (void *) ::GetProcAddress(nullptr, name);
+ }
+ 
+ // Directory routines copied from src/win32/native/java/io/dirent_md.c
+diff --git a/src/hotspot/share/runtime/os.cpp b/src/hotspot/share/runtime/os.cpp
+index f9e3a51..1519ebc 100644
+--- a/src/hotspot/share/runtime/os.cpp
++++ b/src/hotspot/share/runtime/os.cpp
+@@ -179,7 +179,7 @@ char* os::iso8601_time(jlong milliseconds_since_19700101, char* buffer, size_t b
+   // No offset when dealing with UTC
+   time_t UTC_to_local = 0;
+   if (!utc) {
+-#if (defined(_ALLBSD_SOURCE) || defined(_GNU_SOURCE)) && !defined(AIX)
++#if (defined(_ALLBSD_SOURCE) || defined(_GNU_SOURCE)) && !(defined(AIX) || defined(_WINDOWS))
+     UTC_to_local = -(time_struct.tm_gmtoff);
+ #elif defined(_WINDOWS)
+     long zone;
+diff --git a/src/hotspot/share/utilities/forbiddenFunctions.hpp b/src/hotspot/share/utilities/forbiddenFunctions.hpp
+index 9b3c65b..7e80c2e 100644
+--- a/src/hotspot/share/utilities/forbiddenFunctions.hpp
++++ b/src/hotspot/share/utilities/forbiddenFunctions.hpp
+@@ -42,20 +42,25 @@
+ // replacements that should be used instead.  Others are considered obsolete
+ // or have security concerns, either with preferred alternatives, or to be
+ // avoided entirely.
+-
++#ifdef _MSC_VER
+ FORBID_IMPORTED_C_FUNCTION(char* strerror(int), noexcept, "use os::strerror");
+ FORBID_IMPORTED_C_FUNCTION(char* strtok(char*, const char*), noexcept, "use strtok_r");
++#endif
+ 
+ // AIX declarations for sprintf and snprintf are not noexcept, which is
+ // inconsistent with most other system header declarations, including being
+ // inconsistent with vsprintf and fsnprintf.
++#ifdef _MSC_VER
+ FORBID_C_FUNCTION(int sprintf(char*, const char*, ...), NOT_AIX(noexcept), "use os::snprintf");
+ FORBID_C_FUNCTION(int snprintf(char*, size_t, const char*, ...), NOT_AIX(noexcept), "use os::snprintf");
++#endif
+ 
+ PRAGMA_DIAG_PUSH
+ FORBIDDEN_FUNCTION_IGNORE_CLANG_FORTIFY_WARNING
++#ifdef _MSC_VER
+ FORBID_C_FUNCTION(int vsprintf(char*, const char*, va_list), noexcept, "use os::vsnprintf");
+ FORBID_C_FUNCTION(int vsnprintf(char*, size_t, const char*, va_list), noexcept, "use os::vsnprintf");
++#endif
+ PRAGMA_DIAG_POP
+ 
+ // All of the following functions return raw C-heap pointers.  We generally
+diff --git a/src/hotspot/share/utilities/globalDefinitions_gcc.hpp b/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
+index 302a62d..d4ff548 100644
+--- a/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
++++ b/src/hotspot/share/utilities/globalDefinitions_gcc.hpp
+@@ -33,15 +33,14 @@
+ 
+ #include "cppstdlib/cstdlib.hpp"
+ 
+-#include <alloca.h>
++#define _USE_MATH_DEFINES
++
+ #include <ctype.h>
+-#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <inttypes.h>
+ #include <limits.h>
+ #include <math.h>
+-#include <pthread.h>
+ #include <stdarg.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -51,6 +50,9 @@
+ #include <wchar.h>
+ 
+ #if defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(_AIX)
++#include <alloca.h>
++#include <pthread.h>
++#include <dlfcn.h>
+ #include <signal.h>
+ #ifndef __OpenBSD__
+ #include <ucontext.h>
+@@ -65,7 +67,7 @@
+ // checking for nanness
+ #if defined(__APPLE__)
+ inline int g_isnan(double f) { return isnan(f); }
+-#elif defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(_AIX)
++#elif defined(LINUX) || defined(_ALLBSD_SOURCE) || defined(_AIX) || defined(_WIN32)
+ inline int g_isnan(float  f) { return isnan(f); }
+ inline int g_isnan(double f) { return isnan(f); }
+ #else

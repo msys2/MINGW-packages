@@ -1,0 +1,338 @@
+diff --git a/src/hotspot/os_cpu/windows_aarch64/orderAccess_windows_aarch64.hpp b/src/hotspot/os_cpu/windows_aarch64/orderAccess_windows_aarch64.hpp
+index 5385f3e..033cbd5 100644
+--- a/src/hotspot/os_cpu/windows_aarch64/orderAccess_windows_aarch64.hpp
++++ b/src/hotspot/os_cpu/windows_aarch64/orderAccess_windows_aarch64.hpp
+@@ -28,10 +28,31 @@
+ // Included in orderAccess.hpp header file.
+ #include <atomic>
+ using std::atomic_thread_fence;
++#ifdef _MSC_VER
+ #include <arm64intr.h>
++#endif
+ #include "vm_version_aarch64.hpp"
+ #include "runtime/vm_version.hpp"
+ 
++#ifndef _ARM64_BARRIER_SY
++#define _ARM64_BARRIER_SY    0xF
++#define _ARM64_BARRIER_ST    0xE
++#define _ARM64_BARRIER_LD    0xD
++#define _ARM64_BARRIER_ISH   0xB
++#define _ARM64_BARRIER_ISHST 0xA
++#define _ARM64_BARRIER_ISHLD 0x9
++#endif
++
++#ifndef __dmb
++#define __dmb(type) __builtin_arm_dmb(type)
++#endif
++#ifndef __dsb
++#define __dsb(type) __builtin_arm_dsb(type)
++#endif
++#ifndef __isb
++#define __isb(type) __builtin_arm_isb(type)
++#endif
++
+ // Implementation of class OrderAccess.
+ 
+ inline void OrderAccess::loadload()   { acquire(); }
+diff --git a/src/hotspot/os_cpu/windows_aarch64/prefetch_windows_aarch64.inline.hpp b/src/hotspot/os_cpu/windows_aarch64/prefetch_windows_aarch64.inline.hpp
+index a2c8f0c..0802b91 100644
+--- a/src/hotspot/os_cpu/windows_aarch64/prefetch_windows_aarch64.inline.hpp
++++ b/src/hotspot/os_cpu/windows_aarch64/prefetch_windows_aarch64.inline.hpp
+@@ -35,6 +35,15 @@
+ //   target: L1  = 00, L2  = 01, L3  = 10
+ //   policy: KEEP = 0, STRM = 1
+ 
++#ifndef __prefetch2
++#define __prefetch2(addr, prfop) \
++  __builtin_prefetch( \
++    (addr), \
++    (((prfop) & 0x10) ? 1 : 0), \
++    (((prfop) & 0x01) ? 0 : (3 - (((prfop) >> 1) & 0x3))) \
++  )
++#endif
++
+ inline void Prefetch::read (const void *loc, intx interval) {
+   if (interval >= 0) {
+     __prefetch2((const char*) loc + interval, /* PLD + L1 + KEEP */ 0);
+diff --git a/src/hotspot/os_cpu/windows_aarch64/safefetch_windows_aarch64.S b/src/hotspot/os_cpu/windows_aarch64/safefetch_windows_aarch64.S
+index 494b68f..99cad66 100644
+--- a/src/hotspot/os_cpu/windows_aarch64/safefetch_windows_aarch64.S
++++ b/src/hotspot/os_cpu/windows_aarch64/safefetch_windows_aarch64.S
+@@ -1,26 +1,28 @@
+-;
+-; Copyright (c) 2022 SAP SE. All rights reserved.
+-; Copyright (c) 2022, 2025, Oracle and/or its affiliates. All rights reserved.
+-; DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+-;
+-; This code is free software; you can redistribute it and/or modify it
+-; under the terms of the GNU General Public License version 2 only, as
+-; published by the Free Software Foundation.
+-;
+-; This code is distributed in the hope that it will be useful, but WITHOUT
+-; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+-; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+-; version 2 for more details (a copy is included in the LICENSE file that
+-; accompanied this code).
+-;
+-; You should have received a copy of the GNU General Public License version
+-; 2 along with this work; if not, write to the Free Software Foundation,
+-; Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+-;
+-; Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+-; or visit www.oracle.com if you need additional information or have any
+-; questions.
+-;
++//
++// Copyright (c) 2022 SAP SE. All rights reserved.
++// Copyright (c) 2022, 2025, Oracle and/or its affiliates. All rights reserved.
++// DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++//
++// This code is free software; you can redistribute it and/or modify it
++// under the terms of the GNU General Public License version 2 only, as
++// published by the Free Software Foundation.
++//
++// This code is distributed in the hope that it will be useful, but WITHOUT
++// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++// FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++// version 2 for more details (a copy is included in the LICENSE file that
++// accompanied this code).
++//
++// You should have received a copy of the GNU General Public License version
++// 2 along with this work; if not, write to the Free Software Foundation,
++// Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++//
++// Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++// or visit www.oracle.com if you need additional information or have any
++// questions.
++//
++
++#ifdef _MSC_VER
+ 
+     ; Support for int SafeFetch32(int* address, int defaultval);
+     ;
+@@ -63,3 +65,46 @@ _SafeFetchN_continuation
+     ret
+ 
+     END
++
++#else
++
++    // Support for int SafeFetch32(int* address, int defaultval);
++    //
++    //  x0 : address
++    //  w1 : defaultval
++
++    .text
++    .p2align 2
++    .globl _SafeFetch32_fault
++    .globl _SafeFetch32_continuation
++    .globl SafeFetch32_impl
++
++SafeFetch32_impl:
++_SafeFetch32_fault:
++    ldr     w0, [x0]
++    ret
++
++_SafeFetch32_continuation:
++    mov     x0, x1
++    ret
++
++    // Support for intptr_t SafeFetchN(intptr_t* address, intptr_t defaultval);
++    //
++    //  x0 : address
++    //  x1 : defaultval
++
++    .p2align 2
++    .globl _SafeFetchN_fault
++    .globl _SafeFetchN_continuation
++    .globl SafeFetchN_impl
++
++SafeFetchN_impl:
++_SafeFetchN_fault:
++    ldr     x0, [x0]
++    ret
++
++_SafeFetchN_continuation:
++    mov     x0, x1
++    ret
++
++#endif // _MSC_VER
+diff --git a/src/hotspot/os_cpu/windows_aarch64/sve_windows_aarch64.S b/src/hotspot/os_cpu/windows_aarch64/sve_windows_aarch64.S
+index 137cd0f..bbb3474 100644
+--- a/src/hotspot/os_cpu/windows_aarch64/sve_windows_aarch64.S
++++ b/src/hotspot/os_cpu/windows_aarch64/sve_windows_aarch64.S
+@@ -1,25 +1,27 @@
+-;
+-; Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+-; DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+-;
+-; This code is free software; you can redistribute it and/or modify it
+-; under the terms of the GNU General Public License version 2 only, as
+-; published by the Free Software Foundation.
+-;
+-; This code is distributed in the hope that it will be useful, but WITHOUT
+-; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+-; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+-; version 2 for more details (a copy is included in the LICENSE file that
+-; accompanied this code).
+-;
+-; You should have received a copy of the GNU General Public License version
+-; 2 along with this work; if not, write to the Free Software Foundation,
+-; Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+-;
+-; Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+-; or visit www.oracle.com if you need additional information or have any
+-; questions.
+-;
++//
++// Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
++// DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++//
++// This code is free software; you can redistribute it and/or modify it
++// under the terms of the GNU General Public License version 2 only, as
++// published by the Free Software Foundation.
++//
++// This code is distributed in the hope that it will be useful, but WITHOUT
++// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++// FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++// version 2 for more details (a copy is included in the LICENSE file that
++// accompanied this code).
++//
++// You should have received a copy of the GNU General Public License version
++// 2 along with this work; if not, write to the Free Software Foundation,
++// Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++//
++// Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++// or visit www.oracle.com if you need additional information or have any
++// questions.
++//
++
++#ifdef _MSC_VER
+ 
+     ; Support for int get_sve_vector_length();
+     ;
+@@ -47,3 +49,26 @@ get_sve_vector_length
+     ret
+ 
+     END
++
++#else
++
++    // Support for int get_sve_vector_length();
++    //
++    // Returns the current SVE vector length in bytes.
++    // This function uses the RDVL instruction which reads a multiple of the
++    // vector register size into a scalar register.
++    //
++    // Note: This function will fault if SVE is not available or enabled.  The
++    // caller must ensure SVE support is detected before calling.
++
++    .text
++    .p2align 2
++    .globl get_sve_vector_length
++
++get_sve_vector_length:
++    // Use raw instruction encoding so the assembler doesn't require +sve flags.
++    // 0x04BF5020 = rdvl x0, #1 (i.e. x0 = 1 * vector_length_in_bytes)
++    .inst   0x04BF5020
++    ret
++
++#endif // _MSC_VER
+diff --git a/src/hotspot/os_cpu/windows_aarch64/threadLS_windows_aarch64.S b/src/hotspot/os_cpu/windows_aarch64/threadLS_windows_aarch64.S
+index 81749b9..ffcddae 100644
+--- a/src/hotspot/os_cpu/windows_aarch64/threadLS_windows_aarch64.S
++++ b/src/hotspot/os_cpu/windows_aarch64/threadLS_windows_aarch64.S
+@@ -1,25 +1,27 @@
+-;
+-; Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+-; DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+-;
+-; This code is free software; you can redistribute it and/or modify it
+-; under the terms of the GNU General Public License version 2 only, as
+-; published by the Free Software Foundation.
+-;
+-; This code is distributed in the hope that it will be useful, but WITHOUT
+-; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+-; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+-; version 2 for more details (a copy is included in the LICENSE file that
+-; accompanied this code).
+-;
+-; You should have received a copy of the GNU General Public License version
+-; 2 along with this work; if not, write to the Free Software Foundation,
+-; Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+-;
+-; Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+-; or visit www.oracle.com if you need additional information or have any
+-; questions.
+-;
++//
++// Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
++// DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
++//
++// This code is free software; you can redistribute it and/or modify it
++// under the terms of the GNU General Public License version 2 only, as
++// published by the Free Software Foundation.
++//
++// This code is distributed in the hope that it will be useful, but WITHOUT
++// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++// FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++// version 2 for more details (a copy is included in the LICENSE file that
++// accompanied this code).
++//
++// You should have received a copy of the GNU General Public License version
++// 2 along with this work; if not, write to the Free Software Foundation,
++// Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
++//
++// Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
++// or visit www.oracle.com if you need additional information or have any
++// questions.
++//
++
++#ifdef _MSC_VER
+ 
+     ; JavaThread::aarch64_get_thread_helper()
+     ;
+@@ -62,3 +64,43 @@
+ 
+     ENDP
+     END
++
++#else
++
++    // JavaThread::aarch64_get_thread_helper()
++    //
++    // Optimized TLS access to `Thread::_thr_current` on Windows AArch64.
++    // Returns the current thread pointer in x0, clobbers x1, while all other
++    // registers are preserved.
++
++    .text
++    .p2align 2
++
++    // Itanium C++ ABI mangled name for: static Thread* JavaThread::aarch64_get_thread_helper()
++    .globl _ZN10JavaThread25aarch64_get_thread_helperEv
++
++_ZN10JavaThread25aarch64_get_thread_helperEv:
++
++    // x18 holds the TEB, 0x58 is a well-defined offset into the TEB on 64-bit
++    // systems, so the following line loads the thread-local storage pointer
++    // inside the TEB
++    ldr     x1, [x18, #0x58]
++
++    // Load `_tls_index` and zero-extend it to 64 bits to occupy x0
++    adrp    x0, _tls_index
++    ldr     w0, [x0, :lo12:_tls_index]
++
++    // `x0` holds the index, `x1` holds the array base address (each entry is 64
++    // bits long), so in the following line, x1 = array_base[_tls_index]
++    ldr     x1, [x1, x0, lsl #3]
++
++    // Load cached TLS offset of `Thread::_thr_current`
++    adrp    x0, _jvm_thr_current_tls_offset
++    ldr     x0, [x0, :lo12:_jvm_thr_current_tls_offset]
++
++    // Load `Thread::_thr_current` value
++    ldr     x0, [x1, x0]
++
++    ret
++
++#endif // _MSC_VER
