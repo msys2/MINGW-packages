@@ -1,0 +1,158 @@
+From 84769f2759cef5b56e0692be76607bd0b370e9dc Mon Sep 17 00:00:00 2001
+From: Oleg Tolmatcev <oleg.tolmatcev@gmail.com>
+Date: Wed, 30 Dec 2026 02:28:01 +0100
+Subject: [PATCH] clang_delta: fix binop-simplification assertion on duplicates
+
+The same binary operator could be collected twice, which hit an assertion:
+
+- Methods of local classes were visited both while traversing the enclosing
+  function and on their own. Skip local classes in the former case, which also
+  makes sure that the temporary variable is declared in the method instead of
+  the enclosing function.
+
+- Function template instantiations are passed to HandleTopLevelDecl() and share
+  the expressions that didn't need to be rebuilt with the template. Skip
+  instantiations, as rewriting them is the same as rewriting the template.
+---
+ clang_delta/BinOpSimplification.cpp           |  9 ++++++++
+ clang_delta/CMakeLists.txt                    |  4 ++++
+ .../tests/binop-simplification/local_class.cc |  8 +++++++
+ .../binop-simplification/local_class.output   | 10 +++++++++
+ .../tests/binop-simplification/template.cc    |  5 +++++
+ .../binop-simplification/template.output      |  7 ++++++
+ clang_delta/tests/test_clang_delta.py         | 22 +++++++++++++++++++
+ 7 files changed, 65 insertions(+)
+ create mode 100644 clang_delta/tests/binop-simplification/local_class.cc
+ create mode 100644 clang_delta/tests/binop-simplification/local_class.output
+ create mode 100644 clang_delta/tests/binop-simplification/template.cc
+ create mode 100644 clang_delta/tests/binop-simplification/template.output
+
+diff --git a/clang_delta/BinOpSimplification.cpp b/clang_delta/BinOpSimplification.cpp
+index 84630efb..8f850c48 100644
+--- a/clang_delta/BinOpSimplification.cpp
++++ b/clang_delta/BinOpSimplification.cpp
+@@ -56,6 +56,10 @@ public:
+ 
+   bool VisitBinaryOperator(BinaryOperator *BinOp);
+ 
++  // Don't descend into local classes: BSCollectionVisitor visits their methods
++  // separately, with the method set as the current function.
++  bool TraverseCXXRecordDecl(CXXRecordDecl *) { return true; }
++
+ private:
+   void handleSubExpr(Expr *E);
+ 
+@@ -68,6 +72,11 @@ bool BSCollectionVisitor::VisitFunctionDecl(FunctionDecl *FD)
+       !FD->isThisDeclarationADefinition())
+     return true;
+ 
++  // Instantiations are passed to HandleTopLevelDecl() too, and they share the
++  // non-dependent expressions with the template that's already been visited.
++  if (FD->isTemplateInstantiation())
++    return true;
++
+   ConsumerInstance->StmtVisitor->setCurrentFunctionDecl(FD);
+   ConsumerInstance->StmtVisitor->TraverseDecl(FD);
+   ConsumerInstance->StmtVisitor->setCurrentFunctionDecl(NULL);
+diff --git a/clang_delta/CMakeLists.txt b/clang_delta/CMakeLists.txt
+index efc50f1e..aa70763b 100644
+--- a/clang_delta/CMakeLists.txt
++++ b/clang_delta/CMakeLists.txt
+@@ -44,6 +44,10 @@ set(SOURCE_FILES
+   "/tests/aggregate-to-scalar/test5.output"
+   "/tests/aggregate-to-scalar/test6.cc"
+   "/tests/aggregate-to-scalar/test6.output"
++  "/tests/binop-simplification/local_class.cc"
++  "/tests/binop-simplification/local_class.output"
++  "/tests/binop-simplification/template.cc"
++  "/tests/binop-simplification/template.output"
+   "/tests/callexpr-to-value/macro1.c"
+   "/tests/callexpr-to-value/macro1.output"
+   "/tests/callexpr-to-value/macro2.c"
+diff --git a/clang_delta/tests/binop-simplification/local_class.cc b/clang_delta/tests/binop-simplification/local_class.cc
+new file mode 100644
+index 00000000..dc8ce695
+--- /dev/null
++++ b/clang_delta/tests/binop-simplification/local_class.cc
+@@ -0,0 +1,8 @@
++int f(int a, int b, int c) {
++  struct S {
++    int g(int x, int y, int z) {
++      return x + y * z;
++    }
++  };
++  return S().g(a, b, c);
++}
+diff --git a/clang_delta/tests/binop-simplification/local_class.output b/clang_delta/tests/binop-simplification/local_class.output
+new file mode 100644
+index 00000000..ccddcc6e
+--- /dev/null
++++ b/clang_delta/tests/binop-simplification/local_class.output
+@@ -0,0 +1,10 @@
++int f(int a, int b, int c) {
++  struct S {
++    int g(int x, int y, int z) {
++      int __trans_tmp_1;
++      __trans_tmp_1 = y * z;
++      return x + __trans_tmp_1;
++    }
++  };
++  return S().g(a, b, c);
++}
+diff --git a/clang_delta/tests/binop-simplification/template.cc b/clang_delta/tests/binop-simplification/template.cc
+new file mode 100644
+index 00000000..1f20d6a1
+--- /dev/null
++++ b/clang_delta/tests/binop-simplification/template.cc
+@@ -0,0 +1,5 @@
++template <class T> T f(T t) {
++  int x = 1 + 2 * 3;
++  return t + x;
++}
++int g() { return f(1); }
+diff --git a/clang_delta/tests/binop-simplification/template.output b/clang_delta/tests/binop-simplification/template.output
+new file mode 100644
+index 00000000..262fc666
+--- /dev/null
++++ b/clang_delta/tests/binop-simplification/template.output
+@@ -0,0 +1,7 @@
++template <class T> T f(T t) {
++  int __trans_tmp_1;
++  __trans_tmp_1 = 2 * 3;
++  int x = 1 + __trans_tmp_1;
++  return t + x;
++}
++int g() { return f(1); }
+diff --git a/clang_delta/tests/test_clang_delta.py b/clang_delta/tests/test_clang_delta.py
+index 820f4eb2..ac710360 100644
+--- a/clang_delta/tests/test_clang_delta.py
++++ b/clang_delta/tests/test_clang_delta.py
+@@ -134,6 +134,28 @@ class TestClangDelta(unittest.TestCase):
+             '--transformation=aggregate-to-scalar --counter=1',
+         )
+ 
++    def test_binop_simplification_local_class(self):
++        self.check_query_instances(
++            'binop-simplification/local_class.cc',
++            '--query-instances=binop-simplification',
++            'Available transformation instances: 1',
++        )
++        self.check_clang_delta(
++            'binop-simplification/local_class.cc',
++            '--transformation=binop-simplification --counter=1',
++        )
++
++    def test_binop_simplification_template(self):
++        self.check_query_instances(
++            'binop-simplification/template.cc',
++            '--query-instances=binop-simplification',
++            'Available transformation instances: 1',
++        )
++        self.check_clang_delta(
++            'binop-simplification/template.cc',
++            '--transformation=binop-simplification --counter=1',
++        )
++
+     def test_callexpr_to_value_macro1(self):
+         self.check_clang_delta(
+             'callexpr-to-value/macro1.c',

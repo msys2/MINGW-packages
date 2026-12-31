@@ -1,0 +1,244 @@
+diff --git a/cmake/init_target.cmake b/cmake/init_target.cmake
+index 3b8f7d14..687b27c9 100644
+--- a/cmake/init_target.cmake
++++ b/cmake/init_target.cmake
+@@ -25,10 +25,16 @@ function(init_target target_name) # init_target(my_target folder_name)
+             NOMINMAX
+             HAVE_WINSOCK2_H
+             HAVE_WINDOWS_H
+-            HAVE_X86
+-            HAVE_SSE2
+         )
+ 
++        if (is_x86 OR is_x64)
++            target_compile_definitions(${target_name}
++            PRIVATE
++                HAVE_X86
++                HAVE_SSE2
++            )
++        endif()
++
+         if (MSVC) # implies not MINGW
+             target_compile_options(${target_name}
+             PRIVATE
+diff --git a/src/modules/desktop_capture/win/desktop_capture_utils.cc b/src/modules/desktop_capture/win/desktop_capture_utils.cc
+index e0eb2e15..ec7a79c4 100644
+--- a/src/modules/desktop_capture/win/desktop_capture_utils.cc
++++ b/src/modules/desktop_capture/win/desktop_capture_utils.cc
+@@ -21,10 +21,22 @@ namespace utils {
+ // Generates a human-readable string from a COM error.
+ std::string ComErrorToString(const _com_error& error) {
+   webrtc::StringBuilder string_builder;
++#if defined(__MINGW32__)
++#ifdef _UNICODE
++  string_builder.AppendFormat("HRESULT: 0x%08lX, Message: %ls",
++                              static_cast<unsigned long>(error.Error()),
++                              error.ErrorMessage());
++#else
++  string_builder.AppendFormat("HRESULT: 0x%08lX, Message: %s",
++                              static_cast<unsigned long>(error.Error()),
++                              error.ErrorMessage());
++#endif
++#else
+   // Use _bstr_t to simplify the wchar to char conversion for ErrorMessage().
+   _bstr_t error_message(error.ErrorMessage());
+   string_builder.AppendFormat("HRESULT: 0x%08X, Message: %s", error.Error(),
+                               static_cast<const char*>(error_message));
++#endif
+   return string_builder.Release();
+ }
+ 
+diff --git a/src/modules/desktop_capture/win/wgc_capture_session.cc b/src/modules/desktop_capture/win/wgc_capture_session.cc
+index 9a887d7c..3914e342 100644
+--- a/src/modules/desktop_capture/win/wgc_capture_session.cc
++++ b/src/modules/desktop_capture/win/wgc_capture_session.cc
+@@ -191,8 +191,7 @@ bool WgcCaptureSession::MayContainCursor() const {
+   // IsCursorCaptureEnabled was introduced in IGraphicsCaptureSession2.
+   // Default to true (cursor captured) if the interface is not available.
+   ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> session2;
+-  HRESULT hr = session_->QueryInterface(
+-      ABI::Windows::Graphics::Capture::IID_IGraphicsCaptureSession2, &session2);
++  HRESULT hr = session_->QueryInterface(IID_PPV_ARGS(&session2));
+   if (FAILED(hr)) {
+     return true;
+   }
+@@ -297,9 +296,7 @@ HRESULT WgcCaptureSession::StartCapture(const DesktopCaptureOptions& options) {
+       options.prefer_cursor_embedded() || allow_using_texture_;
+   if (!embed_cursor) {
+     ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession2> session2;
+-    if (SUCCEEDED(session_->QueryInterface(
+-            ABI::Windows::Graphics::Capture::IID_IGraphicsCaptureSession2,
+-            &session2))) {
++    if (SUCCEEDED(session_->QueryInterface(IID_PPV_ARGS(&session2)))) {
+       session2->put_IsCursorCaptureEnabled(false);
+     }
+   }
+@@ -310,9 +307,7 @@ HRESULT WgcCaptureSession::StartCapture(const DesktopCaptureOptions& options) {
+   // experience more inline with the DXGI capture path.
+   // This requires 10.0.20348.0 or later, which practically means Windows 11.
+   ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureSession3> session3;
+-  if (SUCCEEDED(session_->QueryInterface(
+-          ABI::Windows::Graphics::Capture::IID_IGraphicsCaptureSession3,
+-          &session3))) {
++  if (SUCCEEDED(session_->QueryInterface(IID_PPV_ARGS(&session3)))) {
+     session3->put_IsBorderRequired(options.wgc_require_border());
+   }
+ 
+diff --git a/src/rtc_base/platform_thread_types.cc b/src/rtc_base/platform_thread_types.cc
+index 64f89fec..e7bf768f 100644
+--- a/src/rtc_base/platform_thread_types.cc
++++ b/src/rtc_base/platform_thread_types.cc
+@@ -105,6 +105,8 @@ void SetCurrentThreadName(const char* name) {
+     set_thread_description_func(::GetCurrentThread(), wide_thread_name);
+   }
+ 
++#if defined(_MSC_VER)
++  // The legacy debugger naming exception requires MSVC structured exceptions.
+   // For details see:
+   // https://docs.microsoft.com/en-us/visualstudio/debugger/how-to-set-a-thread-name-in-native-code
+ #pragma pack(push, 8)
+@@ -124,6 +126,7 @@ void SetCurrentThreadName(const char* name) {
+   } __except (EXCEPTION_EXECUTE_HANDLER) {  // NOLINT
+   }
+ #pragma warning(pop)
++#endif  // defined(_MSC_VER)
+ #elif defined(WEBRTC_LINUX) || defined(WEBRTC_ANDROID)
+   prctl(PR_SET_NAME, reinterpret_cast<unsigned long>(name));  // NOLINT
+ #elif defined(WEBRTC_FREEBSD)
+diff --git a/src/rtc_base/system/rtc_export_template.h b/src/rtc_base/system/rtc_export_template.h
+index 4ac70438..dfbf09dd 100644
+--- a/src/rtc_base/system/rtc_export_template.h
++++ b/src/rtc_base/system/rtc_export_template.h
+@@ -185,8 +185,10 @@
+ 
+ RTC_EXPORT_TEMPLATE_TEST(DEFAULT, );  // NOLINT
+ RTC_EXPORT_TEMPLATE_TEST(DEFAULT, __attribute__((visibility("default"))));
++#if defined(_MSC_VER)
+ RTC_EXPORT_TEMPLATE_TEST(MSVC_HACK, __declspec(dllexport));
+ RTC_EXPORT_TEMPLATE_TEST(DEFAULT, __declspec(dllimport));
++#endif
+ 
+ #undef RTC_EXPORT_TEMPLATE_TEST
+ #undef RTC_EXPORT_TEMPLATE_TEST_DEFAULT_DEFAULT
+diff --git a/src/rtc_base/win/windows_version.cc b/src/rtc_base/win/windows_version.cc
+index 5c1c5581..2a4a6096 100644
+--- a/src/rtc_base/win/windows_version.cc
++++ b/src/rtc_base/win/windows_version.cc
+@@ -18,7 +18,7 @@
+ #include "rtc_base/checks.h"
+ #include "rtc_base/string_utils.h"
+ 
+-#if !defined(__clang__) && _MSC_FULL_VER < 191125507
++#if defined(_MSC_VER) && !defined(__clang__) && _MSC_FULL_VER < 191125507
+ #error VS 2017 Update 3.2 or higher is required
+ #endif
+ 
+diff --git a/cmake/libwebrtcbuild.cmake b/cmake/libwebrtcbuild.cmake
+index f2387cd2..1a2d8897 100644
+--- a/cmake/libwebrtcbuild.cmake
++++ b/cmake/libwebrtcbuild.cmake
+@@ -115,3 +115,11 @@ INTERFACE
+     $<BUILD_INTERFACE:${webrtc_loc}>
+     $<INSTALL_INTERFACE:${webrtc_includedir}>
+ )
++
++if (MINGW)
++    target_include_directories(libwebrtcbuild
++    INTERFACE
++        $<BUILD_INTERFACE:${webrtc_loc}/third_party/wrl/include>
++        $<INSTALL_INTERFACE:${webrtc_includedir}/third_party/wrl/include>
++    )
++endif()
+diff --git a/src/rtc_base/async_dns_resolver.cc b/src/rtc_base/async_dns_resolver.cc
+index 079956e7..84d04eba 100644
+--- a/src/rtc_base/async_dns_resolver.cc
++++ b/src/rtc_base/async_dns_resolver.cc
+@@ -42,7 +42,8 @@ namespace webrtc {
+ namespace {
+ #if defined(WEBRTC_WIN)
+ auto CancelLookupFunction() {
+-  static const auto cancel = reinterpret_cast<decltype(&GetAddrInfoExCancel)>(
++  using CancelLookup = INT (WSAAPI*)(LPHANDLE);
++  static const auto cancel = reinterpret_cast<CancelLookup>(
+       GetProcAddress(GetModuleHandleW(L"ws2_32.dll"), "GetAddrInfoExCancel"));
+   return cancel;
+ }
+diff --git a/src/rtc_base/ssl_stream_adapter.h b/src/rtc_base/ssl_stream_adapter.h
+index 0568bd03..18ef7ee6 100644
+--- a/src/rtc_base/ssl_stream_adapter.h
++++ b/src/rtc_base/ssl_stream_adapter.h
+@@ -11,9 +11,9 @@
+ #ifndef RTC_BASE_SSL_STREAM_ADAPTER_H_
+ #define RTC_BASE_SSL_STREAM_ADAPTER_H_
+ 
+-#include <stddef.h>
+ #include <stdint.h>
+ 
++#include <cstddef>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -129,7 +129,7 @@ class SSLStreamAdapter : public StreamInterface {
+   static std::unique_ptr<SSLStreamAdapter> Create(
+       std::unique_ptr<StreamInterface> stream,
+       absl::AnyInvocable<void(SSLHandshakeError)> handshake_error,
+-      nullptr_t /*field_trials*/) {
++      std::nullptr_t /*field_trials*/) {
+     return Create(std::move(stream), std::move(handshake_error));
+   }
+ 
+diff --git a/src/modules/video_coding/codecs/vp9/vp9_frame_buffer_pool.cc b/src/modules/video_coding/codecs/vp9/vp9_frame_buffer_pool.cc
+index 078feebd..0b093a8d 100644
+--- a/src/modules/video_coding/codecs/vp9/vp9_frame_buffer_pool.cc
++++ b/src/modules/video_coding/codecs/vp9/vp9_frame_buffer_pool.cc
+@@ -42,7 +42,8 @@ void Vp9FrameBufferPool::Vp9FrameBuffer::SetSize(size_t size) {
+   data_.SetSize(size);
+   // libvpx requires the frame buffer callback to zero the memory it hands out.
+   if (size > old_size) {
+-    absl::c_fill(std::span(data_).subspan(old_size), 0);
++    auto new_bytes = std::span(data_).subspan(old_size);
++    absl::c_fill(new_bytes, 0);
+   }
+ }
+ 
+diff --git a/src/modules/desktop_capture/win/window_capture_utils.h b/src/modules/desktop_capture/win/window_capture_utils.h
+index a69bc798..e14cd35c 100644
+--- a/src/modules/desktop_capture/win/window_capture_utils.h
++++ b/src/modules/desktop_capture/win/window_capture_utils.h
+@@ -11,7 +11,11 @@
+ #ifndef MODULES_DESKTOP_CAPTURE_WIN_WINDOW_CAPTURE_UTILS_H_
+ #define MODULES_DESKTOP_CAPTURE_WIN_WINDOW_CAPTURE_UTILS_H_
+ 
++#if defined(__MINGW32__)
++#include <shlobj.h>
++#else
+ #include <shlobj_core.h>
++#endif
+ #include <windows.h>
+ #include <wrl/client.h>
+ 
+diff --git a/src/modules/desktop_capture/win/wgc_capture_session.cc b/src/modules/desktop_capture/win/wgc_capture_session.cc
+--- a/src/modules/desktop_capture/win/wgc_capture_session.cc
++++ b/src/modules/desktop_capture/win/wgc_capture_session.cc
+@@ -39,6 +39,21 @@
+ #include "rtc_base/win/windows_version.h"
+ #include "system_wrappers/include/metrics.h"
+ 
++#if defined(__MINGW32__) && \
++    !defined(____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession6_INTERFACE_DEFINED__)
++// ABI from the Windows 11 SDK's windows.graphics.capture.h.
++namespace ABI::Windows::Graphics::Capture {
++struct IGraphicsCaptureSession6 : IInspectable {
++  virtual HRESULT STDMETHODCALLTYPE get_IncludeSecondaryWindows(
++      boolean* value) = 0;
++  virtual HRESULT STDMETHODCALLTYPE put_IncludeSecondaryWindows(
++      boolean value) = 0;
++};
++inline constexpr IID IID_IGraphicsCaptureSession6 = {
++    0xd7419236, 0xbe20, 0x5e9f, {0xbc, 0xd6, 0xc4, 0xe9, 0x8f, 0xd6, 0xaf, 0xdc}};
++}  // namespace ABI::Windows::Graphics::Capture
++#endif
++
+ using Microsoft::WRL::ComPtr;
+ namespace WGC = ABI::Windows::Graphics::Capture;
+ using IClosable = ABI::Windows::Foundation::IClosable;

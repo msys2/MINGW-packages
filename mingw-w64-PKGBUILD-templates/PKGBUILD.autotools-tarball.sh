@@ -9,18 +9,27 @@ pkgdesc="Some package (mingw-w64)"
 arch=('any')
 mingw_arch=('ucrt64' 'clang64' 'clangarm64')
 url='https://www.somepackage.org/'
-license=('LICENSE')
-makedepends=("${MINGW_PACKAGE_PREFIX}-autotools"
-             "${MINGW_PACKAGE_PREFIX}-cc")
-source=("https://www.somepackage.org/${_realname}/${_realname}-${pkgver}.tar.gz"
-        "0001-A-fix.patch")
+msys2_repository_url='https://www.somepackage.org/'
+msys2_references=(
+  'archlinux: somepackage'
+  'purl: pkg:github/user/repo'
+)
+license=('spdx:LICENSE')
+makedepends=(
+  "${MINGW_PACKAGE_PREFIX}-autotools"
+  "${MINGW_PACKAGE_PREFIX}-cc"
+)
+source=(
+  "https://www.somepackage.org/${_realname}/${_realname}-${pkgver}.tar.gz"
+  '0001-A-fix.patch'
+)
 sha256sums=('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 
 prepare() {
   cd "${_realname}-${pkgver}"
 
-  patch -p1 -i ../0001-A-fix.patch
+  patch -Nbp1 -i "${srcdir}"/0001-A-fix.patch
 }
 
 build() {
@@ -28,9 +37,6 @@ build() {
 
   ../"${_realname}-${pkgver}"/configure \
     --prefix="${MINGW_PREFIX}" \
-    --build="${MINGW_CHOST}" \
-    --host="${MINGW_CHOST}" \
-    --target="${MINGW_CHOST}" \
     --enable-static \
     --enable-shared
 
@@ -38,15 +44,11 @@ build() {
 }
 
 check() {
-  cd "build-${MSYSTEM}"
-
-  make check
+  make -C "build-${MSYSTEM}" check
 }
 
 package() {
-  cd "build-${MSYSTEM}"
+  make -C "build-${MSYSTEM}" install DESTDIR="${pkgdir}"
 
-  make install DESTDIR="${pkgdir}"
-
-  install -Dm644 "../${_realname}-${pkgver}/LICENSE" "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/LICENSE"
+  install -Dm644 "${_realname}-${pkgver}/LICENSE" -t "${pkgdir}${MINGW_PREFIX}/share/licenses/${_realname}/"
 }

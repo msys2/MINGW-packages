@@ -1,0 +1,287 @@
+--- a/Telegram/cmake/build_widget_helper_rust.cmake
++++ b/Telegram/cmake/build_widget_helper_rust.cmake
+@@ -76,6 +76,10 @@
+     run(lipo -create ${built} -output "${HELPER_OUT}/libtwidget_helper_ffi.a.new")
+     publish("${HELPER_OUT}/libtwidget_helper_ffi.a.new" "${HELPER_OUT}/libtwidget_helper_ffi.a")
+     file(REMOVE "${HELPER_OUT}/libtwidget_helper_ffi.a.new")
++elseif (HELPER_MINGW_TARGET)
++    set(archive "${HELPER_MINGW_TARGET}/release/libtwidget_helper_ffi")
++    build("${archive}.d" --target "${HELPER_MINGW_TARGET}")
++    publish("${HELPER_OUT}/target/${archive}.a" "${HELPER_OUT}/libtwidget_helper_ffi.a")
+ elseif (NOT DEFINED HELPER_TARGET)
+     build(release/libtwidget_helper_ffi.d)
+     publish("${HELPER_OUT}/target/release/libtwidget_helper_ffi.a" "${HELPER_OUT}/libtwidget_helper_ffi.a")
+--- a/Telegram/cmake/lib_widget_helper_rust.cmake
++++ b/Telegram/cmake/lib_widget_helper_rust.cmake
+@@ -29,7 +29,10 @@
+ endif()
+ 
+ set(widget_helper_rust_out ${CMAKE_BINARY_DIR}/widget_helper_rust)
+-if (WIN32)
++if (MINGW)
++    set(widget_helper_rust_library ${widget_helper_rust_out}/libtwidget_helper_ffi.a)
++    set(widget_helper_rust_platform -DHELPER_MINGW_TARGET=${TDESKTOP_MINGW_RUST_TARGET})
++elseif (WIN32)
+     # The win7 targets' std imports what the helper's delay loads and lockdown already answer.
+     if (build_winarm)
+         set(widget_helper_rust_target aarch64-pc-windows-msvc)
+@@ -122,6 +125,10 @@
+     if (widget_helper_rust_target MATCHES "-win7-")
+         target_link_libraries(lib_widget_helper_rust INTERFACE advapi32)
+     endif()
++    if (MINGW)
++        # Rust std on MinGW targets uses WaitOnAddress from synchronization.
++        target_link_libraries(lib_widget_helper_rust INTERFACE synchronization)
++    endif()
+ elseif (NOT APPLE)
+     target_link_libraries(lib_widget_helper_rust INTERFACE ${CMAKE_DL_LIBS} m)
+ endif()
+--- a/Telegram/cmake/lib_widget_sandbox.cmake
++++ b/Telegram/cmake/lib_widget_sandbox.cmake
+@@ -80,7 +80,13 @@
+         include/twidget/icu_intl.h
+         src/icu_intl.cpp
+     )
+-    target_link_libraries(lib_widget_sandbox_host PUBLIC bcrypt icu)
++    target_link_libraries(lib_widget_sandbox_host PUBLIC bcrypt)
++    if (MINGW)
++        find_package(ICU REQUIRED COMPONENTS uc i18n)
++        target_link_libraries(lib_widget_sandbox_host PUBLIC ICU::uc ICU::i18n)
++    else()
++        target_link_libraries(lib_widget_sandbox_host PUBLIC icu)
++    endif()
+ endif()
+ 
+ add_library(lib_widget_sandbox_platform STATIC)
+--- a/Telegram/cmake/telegram_widget_helper.cmake
++++ b/Telegram/cmake/telegram_widget_helper.cmake
+@@ -86,6 +86,15 @@
+         $<$<CONFIG:Debug>:ws2_32>
+         delayimp
+     )
++    # MinGW's GUI startup calls main() and its linkers take no MSVC options.
++    if (MINGW)
++        # Unstripped symbols break the eight-byte image alignment the identity digest needs.
++        # The sandboxed helper cannot load the toolchain runtime DLLs from the prefix.
++        target_link_options(TelegramWidgetHelper PRIVATE -s -static)
++        # Binds bcrypt.dll and userenv.dll on first call, as /DELAYLOAD does.
++        target_sources(TelegramWidgetHelper PRIVATE
++            ${src_loc}/_other/widget_helper_win_mingw_imports.cpp)
++    else()
+     target_link_options(TelegramWidgetHelper
+     PRIVATE
+         # GUI image with main(): a console one would start a conhost.exe the job forbids.
+@@ -100,6 +109,7 @@
+     else()
+         target_link_options(TelegramWidgetHelper PRIVATE /DELAYLOAD:bcryptprimitives.dll)
+     endif()
++    endif()
+     if (DESKTOP_APP_WIN7_BASELINE)
+         target_link_options(TelegramWidgetHelper PRIVATE /SUBSYSTEM:WINDOWS,6.01)
+     endif()
+@@ -121,6 +131,12 @@
+     add_dependencies(Telegram TelegramWidgetHelper)
+ 
+     generate_widget_helper_identity(Telegram TelegramWidgetHelper authenticode)
++    # Telegram looks for the helper in modules\<arch> next to its executable.
++    if (DESKTOP_APP_USE_PACKAGED)
++        include(GNUInstallDirs)
++        install(TARGETS TelegramWidgetHelper
++            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}/modules/${widget_helper_arch}")
++    endif()
+ elseif (APPLE)
+     include(cmake/widget_helper_hardening.cmake)
+ 
+--- a/Telegram/ThirdParty/widget-sandbox/packages/desktop/sandbox/src/icu_intl.cpp
++++ b/Telegram/ThirdParty/widget-sandbox/packages/desktop/sandbox/src/icu_intl.cpp
+@@ -2,7 +2,22 @@
+ 
+ #include "twidget/json.h"
+ 
++#ifdef __MINGW32__
++#include <unicode/ucal.h>
++#include <unicode/ucol.h>
++#include <unicode/udat.h>
++#include <unicode/udatpg.h>
++#include <unicode/ufieldpositer.h>
++#include <unicode/ulistformatter.h>
++#include <unicode/uloc.h>
++#include <unicode/unum.h>
++#include <unicode/unumberformatter.h>
++#include <unicode/upluralrules.h>
++#include <unicode/ureldatefmt.h>
++#include <unicode/ustring.h>
++#else
+ #include <icu.h>
++#endif
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+@@ -18,7 +33,9 @@
+ #include <type_traits>
+ #include <vector>
+ 
++#ifdef _MSC_VER
+ #pragma comment(lib, "icu.lib")
++#endif
+ 
+ // Linked: only the C API that Windows 10 1903's icu.dll (ICU 64) exports. icu.h gates the newer functions by
+ // NTDDI_VERSION, which a build for the latest SDK does not stop, and one imported function the system's
+@@ -43,6 +60,17 @@
+ };
+ 
+ const Newer& newer() {
++#ifdef __MINGW32__
++    static const Newer functions{
++        &unumf_openForSkeletonAndLocale,
++        &unumf_close,
++        &unumf_openResult,
++        &unumf_closeResult,
++        &unumf_formatDouble,
++        &uplrules_selectFormatted,
++        &ulistfmt_openForType,
++    };
++#else
+     static const Newer functions = [] {
+         Newer n;
+         HMODULE icu = GetModuleHandleW(L"icu.dll");
+@@ -59,6 +87,7 @@
+         get(n.listOpen, "ulistfmt_openForType");
+         return n;
+     }();
++#endif
+     return functions;
+ }
+ 
+--- a/Telegram/SourceFiles/platform/win/system_intl_win.cpp
++++ b/Telegram/SourceFiles/platform/win/system_intl_win.cpp
+@@ -12,7 +12,11 @@
+ #include "twidget/icu_intl.h"
+ #include "twidget/json.h"
+ 
++#ifdef __MINGW32__
++#include <unicode/uloc.h>
++#else
+ #include <icu.h>
++#endif
+ 
+ namespace Platform {
+ namespace {
+@@ -179,11 +183,13 @@
+ 
+ std::shared_ptr<twidget::IntlProvider> CreateSystemIntl(
+ 		const QString &fallbackLocale) {
++#ifndef __MINGW32__
+ 	// Never freed: delay-loaded ICU imports and IcuIntl's newer() use it.
+ 	static const auto icu = base::Platform::SafeLoadLibrary(L"icu.dll");
+ 	if (!icu) {
+ 		return nullptr;
+ 	}
++#endif
+ 	return std::make_shared<SystemIntl>(fallbackLocale.toStdString());
+ }
+ 
+--- a/Telegram/SourceFiles/_other/widget_helper_win.cpp
++++ b/Telegram/SourceFiles/_other/widget_helper_win.cpp
+@@ -66,7 +66,10 @@
+ 
+ } // namespace
+ 
++// MinGW resolves these imports at load time and declares this hook non-const.
++#ifdef _MSC_VER
+ extern "C" const PfnDliHook __pfnDliNotifyHook2 = AnswerDelayLoad;
++#endif // _MSC_VER
+ #endif // _M_IX86 || _M_X64
+ 
+ namespace WidgetHelper {
+--- a/Telegram/SourceFiles/platform/win/widget_sandbox_win.cpp
++++ b/Telegram/SourceFiles/platform/win/widget_sandbox_win.cpp
+@@ -10,6 +10,9 @@
+ #include <gsl/gsl>
+ 
+ #include <appmodel.h>
++#ifndef PACKAGE_FAMILY_NAME_MAX_LENGTH
++#define PACKAGE_FAMILY_NAME_MAX_LENGTH 64 // Windows SDK appmodel.h
++#endif
+ #include <bcrypt.h>
+ #include <delayimp.h>
+ #include <winternl.h>
+--- /dev/null
++++ b/Telegram/SourceFiles/_other/widget_helper_win_mingw_imports.cpp
+@@ -0,0 +1,76 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++// MinGW linkers have no /DELAYLOAD. The LPAC primary token cannot open
++// non-KnownDLLs, so these imports bind on first call, while the main thread
++// still impersonates the initial token, as MSVC's delay loads do.
++#include <windows.h>
++
++namespace {
++
++using GenerateRandom = LONG(WINAPI*)(PVOID, PUCHAR, ULONG, ULONG);
++using ProfileDirectory = BOOL(WINAPI*)(HANDLE, LPWSTR, LPDWORD);
++
++constexpr auto kDllNotFound = LONG(0xC0000135);
++
++FARPROC Bind(void *volatile *slot, const wchar_t *dll, const char *name) {
++	if (const auto bound = *slot) {
++		return reinterpret_cast<FARPROC>(bound);
++	}
++	const auto module = LoadLibraryExW(
++		dll,
++		nullptr,
++		LOAD_LIBRARY_SEARCH_SYSTEM32);
++	const auto result = module ? GetProcAddress(module, name) : nullptr;
++	if (result) {
++		InterlockedExchangePointer(
++			const_cast<void**>(slot),
++			reinterpret_cast<void*>(result));
++	}
++	return result;
++}
++
++void *volatile GenerateRandomSlot = nullptr;
++void *volatile ProfileDirectorySlot = nullptr;
++
++} // namespace
++
++extern "C" {
++
++LONG WINAPI BCryptGenRandom(
++		PVOID algorithm,
++		PUCHAR buffer,
++		ULONG size,
++		ULONG flags) {
++	const auto bound = reinterpret_cast<GenerateRandom>(Bind(
++		&GenerateRandomSlot,
++		L"bcrypt.dll",
++		"BCryptGenRandom"));
++	return bound ? bound(algorithm, buffer, size, flags) : kDllNotFound;
++}
++
++BOOL WINAPI GetUserProfileDirectoryW(
++		HANDLE token,
++		LPWSTR directory,
++		LPDWORD size) {
++	const auto bound = reinterpret_cast<ProfileDirectory>(Bind(
++		&ProfileDirectorySlot,
++		L"userenv.dll",
++		"GetUserProfileDirectoryW"));
++	if (!bound) {
++		SetLastError(ERROR_MOD_NOT_FOUND);
++		return FALSE;
++	}
++	return bound(token, directory, size);
++}
++
++// Code compiled against the SDK headers calls through these pointers.
++// Plain function pointers keep them constant-initialized.
++GenerateRandom __imp_BCryptGenRandom = BCryptGenRandom;
++ProfileDirectory __imp_GetUserProfileDirectoryW = GetUserProfileDirectoryW;
++
++} // extern "C"

@@ -1,0 +1,80 @@
+Run pthread key destructors after C++ thread_local destructors with
+winpthreads too (MinGW-w64 GCC).
+
+winpthreads runs key destructors when the thread routine returns, before
+the thread's C++ thread_local destructors, which run later from the TLS
+callback on DLL_THREAD_DETACH. glibc has the opposite order and folly relies
+on it: e.g. SingletonThreadLocal's thread_local LocalLifetime destructor
+uses the Tracking object of a folly::ThreadLocal, which was already freed.
+This crashed most threaded tests (executors, futures, hazptr, baton, ...).
+
+Reuse the keys 0010 implements in folly::detail::mingw_tls for the Win32
+emulation: with winpthreads declare pthread_key_create, pthread_key_delete,
+pthread_getspecific and pthread_setspecific in namespace folly, forwarding
+to them, so folly's own unqualified calls use them while code outside folly
+keeps the winpthreads functions.
+
+--- a/folly/portability/PThread.h
++++ b/folly/portability/PThread.h
+@@ -26,6 +26,19 @@
+ #include <sys/thr.h> // @manual
+ #endif
+ 
++#if defined(__MINGW32__)
++namespace folly {
++// winpthreads runs key destructors when the thread routine returns, before
++// the thread's C++ thread_local destructors, but folly::ThreadLocal needs
++// glibc's order (see PThread.cpp). Unqualified calls from within namespace
++// folly find these rather than the winpthreads functions.
++int pthread_key_create(::pthread_key_t* key, void (*destructor)(void*));
++int pthread_key_delete(::pthread_key_t key);
++void* pthread_getspecific(::pthread_key_t key);
++int pthread_setspecific(::pthread_key_t key, const void* value);
++} // namespace folly
++#endif
++
+ #elif !FOLLY_HAVE_PTHREAD
+ 
+ #include <cstdint>
+--- a/folly/portability/PThread.cpp
++++ b/folly/portability/PThread.cpp
+@@ -720,7 +720,8 @@
+ // Key destructors run at thread exit, after the thread's C++ thread_local
+ // destructors, as with glibc; folly::ThreadLocal relies on both. Neither FLS
+ // callbacks nor DLL_THREAD_DETACH give that order: both run before the
+-// thread_local destructors of the MinGW CRT. Instead a thread_local runner,
++// thread_local destructors of the MinGW CRT. winpthreads runs them even
++// earlier, when the thread routine returns. Instead a thread_local runner,
+ // constructed before any other thread_local of this module on the thread,
+ // runs the key destructors when it is destroyed last. A TLS callback
+ // constructs it on DLL_THREAD_ATTACH; threads that predate the module get it
+@@ -864,5 +865,29 @@
+ }
+ } // namespace mingw_tls
+ } // namespace detail
++
++#if FOLLY_HAVE_PTHREAD
++// winpthreads: see PThread.h.
++int pthread_key_create(::pthread_key_t* key, void (*destructor)(void*)) {
++  DWORD index = 0;
++  int ret = detail::mingw_tls::keyCreate(&index, destructor);
++  if (ret == 0) {
++    *key = static_cast<::pthread_key_t>(index);
++  }
++  return ret;
++}
++
++int pthread_key_delete(::pthread_key_t key) {
++  return detail::mingw_tls::keyDelete(key);
++}
++
++void* pthread_getspecific(::pthread_key_t key) {
++  return detail::mingw_tls::getSpecific(key);
++}
++
++int pthread_setspecific(::pthread_key_t key, const void* value) {
++  return detail::mingw_tls::setSpecific(key, value);
++}
++#endif
+ } // namespace folly
+ #endif

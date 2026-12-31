@@ -1,0 +1,852 @@
+diff --git a/src/buffer/out/Row.cpp b/src/buffer/out/Row.cpp
+index 89ab3f6..f712f3d 100644
+--- a/src/buffer/out/Row.cpp
++++ b/src/buffer/out/Row.cpp
+@@ -4,7 +4,9 @@
+ #include "precomp.h"
+ #include "Row.hpp"
+ 
++#ifdef _MSC_VER
+ #include <isa_availability.h>
++#endif
+ 
+ #include "../../types/inc/CodepointWidthDetector.hpp"
+ 
+@@ -14,7 +16,28 @@
+ #pragma warning(disable : 26446) // Prefer to use gsl::at() instead of unchecked subscript operator (bounds.4).
+ #pragma warning(disable : 26472) // Don't use a static_cast for arithmetic conversions. Use brace initialization, gsl::narrow_cast or gsl::narrow (type.1).
+ 
++#ifdef _MSC_VER
+ extern "C" int __isa_available;
++#else
++#if defined(__aarch64__) || defined(_M_ARM64)
++#include <arm_neon.h>
++#else
++enum {
++    __ISA_AVAILABLE_X86 = 0,
++    __ISA_AVAILABLE_SSE2 = 1,
++    __ISA_AVAILABLE_SSE42 = 2,
++    __ISA_AVAILABLE_AVX = 3,
++    __ISA_AVAILABLE_AVX2 = 5,
++};
++
++static inline int __isa_available =
++#if defined(__x86_64__) || defined(_M_AMD64)
++    __builtin_cpu_supports("avx2") ? __ISA_AVAILABLE_AVX2 : (__builtin_cpu_supports("sse4.2") ? __ISA_AVAILABLE_SSE42 : __ISA_AVAILABLE_SSE2);
++#else
++    __ISA_AVAILABLE_X86;
++#endif
++#endif
++#endif // !_MSC_VER
+ 
+ constexpr auto clamp(auto value, auto lo, auto hi)
+ {
+@@ -336,7 +359,7 @@ void ROW::_init() noexcept
+ 
+     do
+     {
+-        vst1q_u16(chars, whitespace);
++        vst1q_u16(reinterpret_cast<uint16_t*>(chars), whitespace);
+         vst1q_u16(charOffsets, offsets);
+         offsets = vaddq_u16(offsets, increment);
+         chars += 8;
+diff --git a/src/buffer/out/UTextAdapter.h b/src/buffer/out/UTextAdapter.h
+index fe6baca..a9e75e9 100644
+--- a/src/buffer/out/UTextAdapter.h
++++ b/src/buffer/out/UTextAdapter.h
+@@ -3,7 +3,14 @@
+ 
+ #pragma once
+ 
++#ifdef _MSC_VER
+ #include <icu.h>
++#else
++#include <unicode/ubrk.h>
++#include <unicode/uchar.h>
++#include <unicode/uregex.h>
++#include <unicode/utext.h>
++#endif
+ 
+ class TextBuffer;
+ 
+diff --git a/src/host/conwinuserrefs.h b/src/host/conwinuserrefs.h
+index 63ac131..ea2e221 100644
+--- a/src/host/conwinuserrefs.h
++++ b/src/host/conwinuserrefs.h
+@@ -80,9 +80,9 @@ typedef struct _CONSOLE_CARET_INFO
+ } CONSOLE_CARET_INFO, *PCONSOLE_CARET_INFO;
+ 
+ NTSTATUS ConsoleControl(
+-    __in CONSOLECONTROL Command,
+-    __in_bcount_opt(ConsoleInformationLength) PVOID ConsoleInformation,
+-    __in DWORD ConsoleInformationLength);
++    CONSOLECONTROL Command,
++    PVOID ConsoleInformation,
++    DWORD ConsoleInformationLength);
+ 
+ /* END WinUserK */
+ };
+diff --git a/src/host/exe/exemain.cpp b/src/host/exe/exemain.cpp
+index 054cdea..ae55cab 100644
+--- a/src/host/exe/exemain.cpp
++++ b/src/host/exe/exemain.cpp
+@@ -21,6 +21,7 @@ TRACELOGGING_DEFINE_PROVIDER(
+     (0x770aa552, 0x671a, 0x5e97, 0x57, 0x9b, 0x15, 0x17, 0x09, 0xec, 0x0d, 0xbd),
+     TraceLoggingOptionMicrosoftTelemetry());
+ 
++#ifdef _MSC_VER
+ // Define a specialization of WRL::Module so we can specify a REGCLS_SINGLEUSE type server.
+ // We would like to use all the conveniences afforded to us by WRL::Module<T>, but it only
+ // creates REGCLS_MULTIPLEUSE with no override. This makes an override for it by taking advantage
+@@ -48,6 +49,7 @@ class DefaultOutOfProcModuleWithRegistrationFlag : public OutOfProcModuleWithReg
+ {
+ };
+ #pragma endregion
++#endif
+ 
+ // Holds the wwinmain open until COM tells us there are no more server connections
+ wil::unique_event _comServerExitEvent;
+@@ -222,8 +224,10 @@ int CALLBACK wWinMain(
+     _In_ PWSTR /*pwszCmdLine*/,
+     _In_ int /*nCmdShow*/)
+ {
++#ifdef ENABLE_TRACING
+     TraceLoggingRegister(g_hConhostV2EventTraceProvider);
+     wil::SetResultLoggingCallback(&Tracing::TraceFailure);
++#endif
+     Microsoft::Console::Interactivity::ServiceLocator::LocateGlobals().hInstance = hInstance;
+ 
+     ConsoleCheckDebug();
+diff --git a/src/host/globals.h b/src/host/globals.h
+index d23c265..2ac0c6b 100644
+--- a/src/host/globals.h
++++ b/src/host/globals.h
+@@ -28,8 +28,10 @@ Revision History:
+ #include "../server/DeviceComm.h"
+ #include "../tsf/Handle.h"
+ 
++#ifdef ENABLE_TRACING
+ #include <TraceLoggingProvider.h>
+ TRACELOGGING_DECLARE_PROVIDER(g_hConhostV2EventTraceProvider);
++#endif
+ 
+ class Globals
+ {
+diff --git a/src/host/precomp.h b/src/host/precomp.h
+index 11787fc..496ec44 100644
+--- a/src/host/precomp.h
++++ b/src/host/precomp.h
+@@ -56,14 +56,17 @@ Abstract:
+ #include <strsafe.h>
+ #include <cwchar>
+ #include <mmsystem.h>
++#include <intrin.h>
+ #include "utils.hpp"
+ 
+ // Including TraceLogging essentials for the binary
++#ifdef ENABLE_TRACING
+ #include <TraceLoggingProvider.h>
+ #include <winmeta.h>
+ TRACELOGGING_DECLARE_PROVIDER(g_hConhostV2EventTraceProvider);
+ #include <telemetry/ProjectTelemetry.h>
+ #include <TraceLoggingActivity.h>
++#endif
+ 
+ #include "tracing.hpp"
+ 
+diff --git a/src/host/proxy/IConsoleHandoff.idl b/src/host/proxy/IConsoleHandoff.idl
+index f819999..a05a9f0 100644
+--- a/src/host/proxy/IConsoleHandoff.idl
++++ b/src/host/proxy/IConsoleHandoff.idl
+@@ -22,12 +22,12 @@ typedef const CONSOLE_PORTABLE_ATTACH_MSG* PCCONSOLE_PORTABLE_ATTACH_MSG;
+     uuid(E686C757-9A35-4A1C-B3CE-0BCC8B5C69F4)
+ ] interface IConsoleHandoff : IUnknown
+ {
+-    HRESULT EstablishHandoff([in, system_handle(sh_file)] HANDLE server,
+-                             [in, system_handle(sh_event)] HANDLE inputEvent,
++    HRESULT EstablishHandoff([in] HANDLE server,
++                             [in] HANDLE inputEvent,
+                              [in, ref] PCCONSOLE_PORTABLE_ATTACH_MSG msg,
+-                             [in, system_handle(sh_pipe)] HANDLE signalPipe,
+-                             [in, system_handle(sh_process)] HANDLE inboxProcess,
+-                             [out, system_handle(sh_process)] HANDLE* process);
++                             [in] HANDLE signalPipe,
++                             [in] HANDLE inboxProcess,
++                             [out] HANDLE* process);
+ };
+ 
+ [
+diff --git a/src/inc/LibraryIncludes.h b/src/inc/LibraryIncludes.h
+index 609b2ae..75671e8 100644
+--- a/src/inc/LibraryIncludes.h
++++ b/src/inc/LibraryIncludes.h
+@@ -16,12 +16,77 @@
+ // STL
+ 
+ // Block minwindef.h min/max macros to prevent <algorithm> conflict
++#ifndef NOMINMAX
+ #define NOMINMAX
++#endif
+ // Exclude rarely-used stuff from Windows headers
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ 
++#ifndef _MSC_VER
++
++#include <new>
++
++#include <wrl/implements.h>
++
++#define __NOTHROW_T_DEFINED
++
++#undef UNREFERENCED_PARAMETER
++#define UNREFERENCED_PARAMETER(P) (void)(P)
++
++#ifndef E_ILLEGAL_METHOD_CALL
++#define E_ILLEGAL_METHOD_CALL _HRESULT_TYPEDEF_(0x8000000EL)
++#endif
++
++#ifndef NTSTATUS_FROM_WIN32
++#define NTSTATUS_FROM_WIN32(x) ((NTSTATUS)(x) <= 0 ? ((NTSTATUS)(x)) : ((NTSTATUS) (((x) & 0x0000FFFF) | (0x7 << 16) | 0xC0000000)))
++#endif
++
++#ifndef __TextDecorationLineStyle_ENUM_DEFINED__
++#define __TextDecorationLineStyle_ENUM_DEFINED__
++enum TextDecorationLineStyle
++{
++    TextDecorationLineStyle_None = 0,
++    TextDecorationLineStyle_Single = 1,
++    TextDecorationLineStyle_WordsOnly = 2,
++    TextDecorationLineStyle_Double = 3,
++    TextDecorationLineStyle_Dot = 4,
++    TextDecorationLineStyle_Dash = 5,
++    TextDecorationLineStyle_DashDot = 6,
++    TextDecorationLineStyle_DashDotDot = 7,
++    TextDecorationLineStyle_Wavy = 8,
++    TextDecorationLineStyle_ThickSingle = 9,
++    TextDecorationLineStyle_DoubleWavy = 11,
++    TextDecorationLineStyle_ThickWavy = 12,
++    TextDecorationLineStyle_LongDash = 13,
++    TextDecorationLineStyle_ThickDash = 14,
++    TextDecorationLineStyle_ThickDashDot = 15,
++    TextDecorationLineStyle_ThickDashDotDot = 16,
++    TextDecorationLineStyle_ThickDot = 17,
++    TextDecorationLineStyle_ThickLongDash = 18,
++    TextDecorationLineStyle_Other = -1
++};
++#endif
++
++#ifndef ENABLE_TRACING
++#define TRACELOGGING_DECLARE_PROVIDER(x)
++#define TRACELOGGING_DEFINE_PROVIDER(...)
++#define TraceLoggingActivity(...)
++#define TraceLoggingFunction(...)
++#define TraceLoggingHResult(...)
++#define TraceLoggingKeyword(...)
++#define TraceLoggingLevel(...)
++#define TraceLoggingOptionGroup(...)
++#define TraceLoggingValue(...)
++#define TraceLoggingWrite(...) ((void)0)
++#define TraceLoggingProviderEnabled(...) 0
++#define TraceLoggingRegister(x)
++#define TraceLoggingUnregister(x)
++#endif
++
++#endif // !_MSC_VER
++
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
+@@ -59,6 +124,7 @@
+ #include <wil/filesystem.h>
+ // Due to the use of RESOURCE_SUPPRESS_STL in result.h, we need to include resource.h first, which happens
+ // implicitly through the includes above. If RESOURCE_SUPPRESS_STL is gone, the order doesn't matter anymore.
++#include <wil/resource.h>
+ #include <wil/result.h>
+ #include <wil/nt_result_macros.h>
+ 
+diff --git a/src/inc/til/bit.h b/src/inc/til/bit.h
+index 46f4747..897c7c6 100644
+--- a/src/inc/til/bit.h
++++ b/src/inc/til/bit.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <bit>
++
+ namespace til
+ {
+     // When you cast a signed integer to an unsigned one, the compiler will use "sign extension"
+diff --git a/src/inc/til/hash.h b/src/inc/til/hash.h
+index 0386207..8a1943d 100644
+--- a/src/inc/til/hash.h
++++ b/src/inc/til/hash.h
+@@ -23,6 +23,10 @@
+ #error "Unsupported architecture for til::hash"
+ #endif
+ 
++#if !defined(_MSC_VER) && defined(__aarch64__)
++extern "C" unsigned long long __umulh(unsigned long long, unsigned long long) noexcept;
++#endif
++
+ namespace til
+ {
+     template<typename T>
+diff --git a/src/inc/til/regex.h b/src/inc/til/regex.h
+index 0ddc84e..9bce0f9 100644
+--- a/src/inc/til/regex.h
++++ b/src/inc/til/regex.h
+@@ -3,7 +3,13 @@
+ 
+ #pragma once
+ 
++#ifdef _MSC_VER
+ #include <icu.h>
++#else
++#include <unicode/utext.h>
++#include <unicode/ubrk.h>
++#include <unicode/uchar.h>
++#endif
+ 
+ namespace til::ICU // Terminal Implementation Library. Also: "Today I Learned"
+ {
+diff --git a/src/interactivity/base/EventSynthesis.cpp b/src/interactivity/base/EventSynthesis.cpp
+index b77b57f..c81d988 100644
+--- a/src/interactivity/base/EventSynthesis.cpp
++++ b/src/interactivity/base/EventSynthesis.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "precomp.h"
+ #include "../inc/EventSynthesis.hpp"
++#include "../src/inc/FeatureFlags.h"
+ 
+ // TODO: MSFT 14150722 - can these const values be generated at
+ // runtime without breaking compatibility?
+diff --git a/src/interactivity/win32/ConsoleControl.hpp b/src/interactivity/win32/ConsoleControl.hpp
+index 176523b..0d5f113 100644
+--- a/src/interactivity/win32/ConsoleControl.hpp
++++ b/src/interactivity/win32/ConsoleControl.hpp
+@@ -25,7 +25,9 @@ Author(s):
+ #define GWL_CONSOLE_WNDALLOC (3 * sizeof(DWORD))
+ 
+ // Used for pre-resize querying of the new scaled size of a window when the DPI is about to change.
++#ifndef WM_GETDPISCALEDSIZE
+ #define WM_GETDPISCALEDSIZE 0x02E4
++#endif
+ 
+ namespace Microsoft::Console::Interactivity::Win32
+ {
+diff --git a/src/interactivity/win32/SystemConfigurationProvider.hpp b/src/interactivity/win32/SystemConfigurationProvider.hpp
+index 4fd9093..7fc819a 100644
+--- a/src/interactivity/win32/SystemConfigurationProvider.hpp
++++ b/src/interactivity/win32/SystemConfigurationProvider.hpp
+@@ -25,19 +25,19 @@ namespace Microsoft::Console::Interactivity::Win32
+     public:
+         ~SystemConfigurationProvider() = default;
+ 
+-        bool IsCaretBlinkingEnabled();
++        bool IsCaretBlinkingEnabled() override;
+ 
+-        UINT GetCaretBlinkTime();
+-        int GetNumberOfMouseButtons();
++        UINT GetCaretBlinkTime() override;
++        int GetNumberOfMouseButtons() override;
+         ULONG GetCursorWidth() override;
+-        ULONG GetNumberOfWheelScrollLines();
+-        ULONG GetNumberOfWheelScrollCharacters();
++        ULONG GetNumberOfWheelScrollLines() override;
++        ULONG GetNumberOfWheelScrollCharacters() override;
+ 
+         void GetSettingsFromLink(_Inout_ Settings* pLinkSettings,
+                                  _Inout_updates_bytes_(*pdwTitleLength) LPWSTR pwszTitle,
+                                  _Inout_ PDWORD pdwTitleLength,
+                                  _In_ PCWSTR pwszCurrDir,
+                                  _In_ PCWSTR pwszAppName,
+-                                 _Inout_opt_ IconInfo* iconInfo);
++                                 _Inout_opt_ IconInfo* iconInfo) override;
+     };
+ }
+diff --git a/src/interactivity/win32/icon.cpp b/src/interactivity/win32/icon.cpp
+index f25e7af..662fe2e 100644
+--- a/src/interactivity/win32/icon.cpp
++++ b/src/interactivity/win32/icon.cpp
+@@ -422,7 +422,7 @@ Icon& Icon::Instance()
+     {
+ #pragma warning(push)
+ #pragma warning(disable : 4302) // typecast warning from MAKEINTRESOURCE
+-        _hDefaultIcon = LoadIconW(nullptr, MAKEINTRESOURCE(IDI_APPLICATION));
++        _hDefaultIcon = LoadIconW(nullptr, IDI_APPLICATION);
+ #pragma warning(pop)
+ 
+         if (_hDefaultIcon == nullptr)
+@@ -435,7 +435,7 @@ Icon& Icon::Instance()
+ #pragma warning(push)
+ #pragma warning(disable : 4302) // typecast warning from MAKEINTRESOURCE
+             _hDefaultSmIcon = (HICON)LoadImageW(nullptr,
+-                                                MAKEINTRESOURCE(IDI_APPLICATION),
++                                                IDI_APPLICATION,
+                                                 IMAGE_ICON,
+                                                 GetSystemMetrics(SM_CXSMICON),
+                                                 GetSystemMetrics(SM_CYSMICON),
+diff --git a/src/interactivity/win32/window.cpp b/src/interactivity/win32/window.cpp
+index aa21904..1a0a3fe 100644
+--- a/src/interactivity/win32/window.cpp
++++ b/src/interactivity/win32/window.cpp
+@@ -45,6 +45,131 @@ using namespace Microsoft::Console::Render;
+ 
+ ATOM Window::s_atomWindowClass = 0;
+ 
++#ifndef _MSC_VER
++
++#ifndef STATUS_NOT_IMPLEMENTED
++#define STATUS_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002L)
++#endif
++
++namespace Microsoft::Console::Render::Atlas
++{
++    AtlasEngine::AtlasEngine() = default;
++
++    HRESULT AtlasEngine::StartPaint() noexcept { return S_OK; }
++    HRESULT AtlasEngine::EndPaint() noexcept { return S_OK; }
++    HRESULT AtlasEngine::Present(HANDLE) noexcept { return S_OK; }
++    HRESULT AtlasEngine::ScrollFrame() noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::Invalidate(const til::rect*) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateCursor(const til::rect*) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateSystem(const til::rect*) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateSelection(std::span<const til::rect>) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateHighlight(std::span<const til::point_span>, const TextBuffer&) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateScroll(const til::point*) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateAll() noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::InvalidateTitle(std::wstring_view) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::NotifyNewText(const std::wstring_view) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PrepareRenderInfo(RenderFrameInfo) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::ResetLineTransform() noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PrepareLineTransform(LineRendition, til::CoordType, til::CoordType) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintBackground() noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintBufferLine(std::span<const Cluster>, til::point, bool) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintBufferGridLines(const GridLineSet, const COLORREF, const COLORREF, const size_t, const til::point) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintImageSlice(const ImageSlice&, til::CoordType, til::CoordType) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintSelection(const til::rect&) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::PaintCursor(const CursorOptions&) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::UpdateDrawingBrushes(const TextAttribute&, const RenderSettings&, gsl::not_null<IRenderData*>, bool, bool) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::UpdateFont(const FontInfoDesired&, FontInfo&) noexcept { return S_OK; }
++    HRESULT AtlasEngine::UpdateSoftFont(std::span<const uint16_t>, til::size, size_t) noexcept { return S_OK; }
++    HRESULT AtlasEngine::UpdateDpi(int) noexcept { return S_OK; }
++    HRESULT AtlasEngine::UpdateViewport(const til::inclusive_rect&) noexcept { return S_OK; }
++    HRESULT AtlasEngine::GetProposedFont(const FontInfoDesired&, FontInfo&, int) noexcept { return S_OK; }
++    HRESULT AtlasEngine::GetDirtyArea(std::span<const til::rect>&) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::IsGlyphWideByFont(std::wstring_view, bool*) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::UpdateTitle(std::wstring_view) noexcept { return E_NOTIMPL; }
++    HRESULT AtlasEngine::SetHwnd(HWND) noexcept { return S_OK; }
++
++    HRESULT AtlasEngine::GetFontSize(til::size* pFontSize) noexcept
++    {
++        if (pFontSize) {
++            *pFontSize = { 8, 16 };
++        }
++        return S_OK;
++    }
++
++    bool AtlasEngine::RequiresContinuousRedraw() noexcept { return false; }
++    bool AtlasEngine::WaitUntilCanRender(HANDLE) noexcept { return false; }
++    void AtlasEngine::UpdateHyperlinkHoveredId(uint16_t) noexcept {}
++}
++
++namespace Microsoft::Console::Internal::Theming
++{
++    HRESULT TrySetDarkMode(HWND) noexcept
++    {
++        return S_OK;
++    }
++}
++
++struct _CD_IO_DISPLAY_SIZE;
++struct _CD_IO_ROW_INFORMATION;
++
++NTSTATUS WDDMConCreate(HANDLE* phWddmCon)
++{
++    if (phWddmCon)
++    {
++        *phWddmCon = nullptr;
++    }
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS WDDMConDestroy(HANDLE)
++{
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS WDDMConGetDisplaySize(HANDLE, _CD_IO_DISPLAY_SIZE*)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS WDDMConEnableDisplayAccess(HANDLE, BOOLEAN)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS WDDMConBeginUpdateDisplayBatch(HANDLE)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS WDDMConEndUpdateDisplayBatch(HANDLE)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++NTSTATUS WDDMConUpdateDisplay(HANDLE, const _CD_IO_ROW_INFORMATION*, BOOLEAN)
++{
++    return STATUS_NOT_IMPLEMENTED;
++}
++
++namespace Microsoft::Console::Internal::ProcessPolicy
++{
++    [[nodiscard]] HRESULT CheckAppModelPolicy(HANDLE, bool& fIsWrongWay) noexcept
++    {
++        fIsWrongWay = false;
++        return S_OK;
++    }
++
++    [[nodiscard]] HRESULT CheckIntegrityLevelPolicy(HANDLE, bool& fIsWrongWay) noexcept
++    {
++        fIsWrongWay = false;
++        return S_OK;
++    }
++}
++
++extern "C" const GUID GUID_PROP_COMPOSING = { 0xe12112a0, 0x7277, 0x4027, { 0x85, 0x91, 0x1b, 0xe5, 0x31, 0x43, 0x05, 0xaa } };
++
++#endif
++
+ Window::Window() :
+     _fIsInFullscreen(false),
+     _pSettings(nullptr),
+diff --git a/src/interactivity/win32/windowUiaProvider.hpp b/src/interactivity/win32/windowUiaProvider.hpp
+index f925834..1a9420e 100644
+--- a/src/interactivity/win32/windowUiaProvider.hpp
++++ b/src/interactivity/win32/windowUiaProvider.hpp
+@@ -60,18 +60,18 @@ namespace Microsoft::Console::Interactivity::Win32
+ 
+         // IRawElementProviderFragment methods
+         virtual IFACEMETHODIMP Navigate(_In_ NavigateDirection direction,
+-                                        _COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider);
++                                        _COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider) override;
+         IFACEMETHODIMP GetRuntimeId(_Outptr_result_maybenull_ SAFEARRAY** ppRuntimeId) override;
+         IFACEMETHODIMP get_BoundingRectangle(_Out_ UiaRect* pRect) override;
+         IFACEMETHODIMP GetEmbeddedFragmentRoots(_Outptr_result_maybenull_ SAFEARRAY** ppRoots) override;
+-        virtual IFACEMETHODIMP SetFocus();
++        virtual IFACEMETHODIMP SetFocus() override;
+         IFACEMETHODIMP get_FragmentRoot(_COM_Outptr_result_maybenull_ IRawElementProviderFragmentRoot** ppProvider) override;
+ 
+         // IRawElementProviderFragmentRoot methods
+         virtual IFACEMETHODIMP ElementProviderFromPoint(_In_ double x,
+                                                         _In_ double y,
+-                                                        _COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider);
+-        virtual IFACEMETHODIMP GetFocus(_COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider);
++                                                        _COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider) override;
++        virtual IFACEMETHODIMP GetFocus(_COM_Outptr_result_maybenull_ IRawElementProviderFragment** ppProvider) override;
+ 
+         til::rect GetWindowRect() const noexcept;
+         HWND GetWindowHandle() const;
+diff --git a/src/propslib/DelegationConfig.cpp b/src/propslib/DelegationConfig.cpp
+index 2ba4d85..2d38f26 100644
+--- a/src/propslib/DelegationConfig.cpp
++++ b/src/propslib/DelegationConfig.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "RegistrySerialization.hpp"
+ 
++#ifdef _MSC_VER
++
+ #include <wil/resource.h>
+ #include <wil/winrt.h>
+ #include <windows.foundation.collections.h>
+@@ -305,3 +307,12 @@ try
+     return S_OK;
+ }
+ CATCH_RETURN()
++
++#else // !_MSC_VER
++
++DelegationConfig::DelegationPair DelegationConfig::s_GetDelegationPair() noexcept
++{
++    return {};
++}
++
++#endif // !_MSC_VER
+diff --git a/src/propslib/RegistrySerialization.cpp b/src/propslib/RegistrySerialization.cpp
+index 2800854..b9a446d 100644
+--- a/src/propslib/RegistrySerialization.cpp
++++ b/src/propslib/RegistrySerialization.cpp
+@@ -4,10 +4,17 @@
+ #include "precomp.h"
+ 
+ #include "RegistrySerialization.hpp"
++//#include "DelegationConfig.hpp"
++//#include "Settings.hpp"
+ 
+ #pragma hdrstop
+ 
++#ifdef _MSC_VER
+ #define SET_FIELD_AND_SIZE(x) UFIELD_OFFSET(Settings, x), RTL_FIELD_SIZE(Settings, x)
++#else
++#undef SET_FIELD_AND_SIZE
++#define SET_FIELD_AND_SIZE(x) offsetof(Settings, x), sizeof(((Settings*)0)->x)
++#endif
+ 
+ #define NT_TESTNULL(var) (((var) == nullptr) ? STATUS_NO_MEMORY : STATUS_SUCCESS)
+ 
+@@ -145,6 +152,10 @@ const size_t RegistrySerialization::s_GlobalPropMappingsSize = ARRAYSIZE(s_Globa
+             pcoordField->Y = HIWORD(dwValue);
+             break;
+         }
++        case _RegPropertyType::String:
++        {
++            break;
++        }
+         }
+     }
+ 
+diff --git a/src/propslib/TrueTypeFontList.cpp b/src/propslib/TrueTypeFontList.cpp
+index 367b854..699a71c 100644
+--- a/src/propslib/TrueTypeFontList.cpp
++++ b/src/propslib/TrueTypeFontList.cpp
+@@ -14,7 +14,7 @@
+ SINGLE_LIST_ENTRY TrueTypeFontList::s_ttFontList;
+ 
+ WORD ConvertStringToDec(
+-    __in LPTSTR lpch)
++    LPTSTR lpch)
+ {
+     TCHAR ch;
+     WORD val = 0;
+diff --git a/src/renderer/base/RenderSettings.cpp b/src/renderer/base/RenderSettings.cpp
+index 292f86f..e82cc78 100644
+--- a/src/renderer/base/RenderSettings.cpp
++++ b/src/renderer/base/RenderSettings.cpp
+@@ -7,6 +7,7 @@
+ #include "../base/renderer.hpp"
+ #include "../../types/inc/ColorFix.hpp"
+ #include "../../types/inc/colorTable.hpp"
++#include "../src/inc/FeatureFlags.h"
+ 
+ using namespace Microsoft::Console::Render;
+ using Microsoft::Console::Utils::InitializeColorTable;
+diff --git a/src/server/IoDispatchers.cpp b/src/server/IoDispatchers.cpp
+index 209b70f..3e0e365 100644
+--- a/src/server/IoDispatchers.cpp
++++ b/src/server/IoDispatchers.cpp
+@@ -25,7 +25,9 @@ using namespace Microsoft::Console::Interactivity;
+ //
+ // Object Name not found.
+ //
++#ifndef STATUS_OBJECT_NAME_NOT_FOUND
+ #define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034L)
++#endif
+ 
+ // Routine Description:
+ // - This routine handles IO requests to create new objects. It validates the request, creates the object and a "handle" to it.
+diff --git a/src/terminal/adapter/SixelParser.cpp b/src/terminal/adapter/SixelParser.cpp
+index 9273f7d..b8d7dc3 100644
+--- a/src/terminal/adapter/SixelParser.cpp
++++ b/src/terminal/adapter/SixelParser.cpp
+@@ -226,6 +226,8 @@ int SixelParser::_applyPendingCommand()
+         case States::Attributes:
+             _updateRasterAttributes({ _parameters.data(), _parameters.size() });
+             return 1;
++        case States::Normal:
++            break;
+         }
+     }
+     return 1;
+diff --git a/src/terminal/adapter/adaptDispatch.cpp b/src/terminal/adapter/adaptDispatch.cpp
+index 5f69cb8..a4bdfce 100644
+--- a/src/terminal/adapter/adaptDispatch.cpp
++++ b/src/terminal/adapter/adaptDispatch.cpp
+@@ -11,6 +11,7 @@
+ #include "../../types/inc/utils.hpp"
+ #include "../../types/inc/Viewport.hpp"
+ #include "../parser/ascii.hpp"
++#include "../src/inc/FeatureFlags.h"
+ 
+ using namespace Microsoft::Console::Types;
+ using namespace Microsoft::Console::Render;
+diff --git a/src/terminal/adapter/adaptDispatch.hpp b/src/terminal/adapter/adaptDispatch.hpp
+index cc60e2d..ab60a1e 100644
+--- a/src/terminal/adapter/adaptDispatch.hpp
++++ b/src/terminal/adapter/adaptDispatch.hpp
+@@ -19,6 +19,7 @@ Author(s):
+ #include "FontBuffer.hpp"
+ #include "MacroBuffer.hpp"
+ #include "PageManager.hpp"
++#include "SixelParser.hpp"
+ #include "terminalOutput.hpp"
+ #include "../input/terminalInput.hpp"
+ #include "../../types/inc/sgrStack.hpp"
+diff --git a/src/terminal/input/terminalInput.cpp b/src/terminal/input/terminalInput.cpp
+index 322f965..f021c28 100644
+--- a/src/terminal/input/terminalInput.cpp
++++ b/src/terminal/input/terminalInput.cpp
+@@ -7,6 +7,7 @@
+ #include <til/unicode.h>
+ 
+ #include "../types/inc/IInputEvent.hpp"
++#include "../src/inc/FeatureFlags.h"
+ 
+ // Throughout portions of this file will be "KKP>" comments,
+ // which refer to the kitty keyboard protocol documentation:
+diff --git a/src/terminal/parser/tracing.hpp b/src/terminal/parser/tracing.hpp
+index 56e449f..31f848d 100644
+--- a/src/terminal/parser/tracing.hpp
++++ b/src/terminal/parser/tracing.hpp
+@@ -15,8 +15,10 @@ Abstract:
+ #pragma once
+ 
+ // Including TraceLogging essentials for the binary
++#ifdef ENABLE_TRACING
+ #include <winmeta.h>
+ #include <TraceLoggingProvider.h>
++#endif
+ 
+ namespace Microsoft::Console::VirtualTerminal
+ {
+diff --git a/src/tsf/Implementation.h b/src/tsf/Implementation.h
+index 5c55624..2eed927 100644
+--- a/src/tsf/Implementation.h
++++ b/src/tsf/Implementation.h
+@@ -3,6 +3,59 @@
+ 
+ #pragma once
+ 
++#ifndef _MSC_VER
++
++#ifndef TF_CLIENTID_NULL
++#define TF_CLIENTID_NULL ((TfClientId)0)
++#endif
++
++#ifndef TF_INVALID_GUIDATOM
++#define TF_INVALID_GUIDATOM ((TfGuidAtom)0)
++#endif
++
++#ifndef __ITfContextOwner_INTERFACE_DEFINED__
++#define __ITfContextOwner_INTERFACE_DEFINED__
++
++#include <textstor.h>
++
++DEFINE_GUID(IID_ITfContextOwner, 0xaa80e80c, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
++
++MIDL_INTERFACE("aa80e80c-2021-11d2-93e0-0060b067b86e")
++ITfContextOwner : public IUnknown
++{
++public:
++    virtual HRESULT STDMETHODCALLTYPE GetACPFromPoint(
++        const POINT* ptScreen,
++        DWORD dwFlags,
++        LONG* pacp) = 0;
++
++    virtual HRESULT STDMETHODCALLTYPE GetTextExt(
++        LONG acpStart,
++        LONG acpEnd,
++        RECT* prc,
++        BOOL* pfClipped) = 0;
++
++    virtual HRESULT STDMETHODCALLTYPE GetScreenExt(
++        RECT* prc) = 0;
++
++    virtual HRESULT STDMETHODCALLTYPE GetStatus(
++        TF_STATUS* pdcs) = 0;
++
++    virtual HRESULT STDMETHODCALLTYPE GetWnd(
++        HWND* phwnd) = 0;
++
++    virtual HRESULT STDMETHODCALLTYPE GetAttribute(
++        REFGUID rguidAttribute,
++        VARIANT* pvarValue) = 0;
++};
++
++#ifdef __CRT_UUID_DECL
++__CRT_UUID_DECL(ITfContextOwner, 0xaa80e80c, 0x2021, 0x11d2, 0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e)
++#endif
++#endif
++
++#endif // !_MSC_VER
++
+ class TextAttribute;
+ 
+ namespace Microsoft::Console::Render
+diff --git a/src/types/UiaTextRangeBase.hpp b/src/types/UiaTextRangeBase.hpp
+index 2b36ccc..4476ba7 100644
+--- a/src/types/UiaTextRangeBase.hpp
++++ b/src/types/UiaTextRangeBase.hpp
+@@ -19,6 +19,7 @@ Author(s):
+ #pragma once
+ 
+ #include <UIAutomationCore.h>
++#include <wrl/implements.h>
+ 
+ #include "IUiaTraceable.h"
+ #include "unicode.hpp"
+diff --git a/src/types/UiaTracing.h b/src/types/UiaTracing.h
+index 58c9523..6b4e127 100644
+--- a/src/types/UiaTracing.h
++++ b/src/types/UiaTracing.h
+@@ -17,8 +17,10 @@ Author(s):
+ 
+ #pragma once
+ 
++#ifdef ENABLE_TRACING
+ #include <winmeta.h>
+ #include <TraceLoggingProvider.h>
++#endif
+ #include "UiaTextRangeBase.hpp"
+ #include "ScreenInfoUiaProviderBase.h"
+ 
+diff --git a/src/types/utils.cpp b/src/types/utils.cpp
+index 833b269..75d97cd 100644
+--- a/src/types/utils.cpp
++++ b/src/types/utils.cpp
+@@ -9,7 +9,17 @@
+ 
+ #include "inc/colorTable.hpp"
+ 
++#ifdef _MSC_VER
+ #include <icu.h>
++#else
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
++#include <unicode/utext.h>
++#include <unicode/ubrk.h>
++#include <unicode/uchar.h>
++#endif
++
+ #include <shlwapi.h>
+ 
+ using namespace Microsoft::Console;
+@@ -720,10 +730,12 @@ bool Utils::IsValidHandle(const HANDLE handle) noexcept
+ #define FILE_PIPE_BYTE_STREAM_MODE 0x00000000
+ #define FILE_PIPE_QUEUE_OPERATION 0x00000000
+ 
++#ifdef _MSC_VER
+ typedef struct _FILE_MODE_INFORMATION
+ {
+     ULONG Mode;
+ } FILE_MODE_INFORMATION, *PFILE_MODE_INFORMATION;
++#endif
+ 
+ extern "C" NTSTATUS NTAPI NtQueryInformationFile(
+     HANDLE FileHandle,
+@@ -1201,7 +1213,7 @@ const wchar_t* Utils::FindActionableControlCharacter(const wchar_t* beg, const s
+             goto plainSearch;
+         }
+ 
+-        const auto wch = vld1q_u16(it);
++        const auto wch = vld1q_u16(reinterpret_cast<const uint16_t*>(it));
+         const auto a = vcleq_u16(wch, vdupq_n_u16(0x1f));
+         const auto b = vcleq_u16(vsubq_u16(wch, vdupq_n_u16(0x7f)), vdupq_n_u16(0x20));
+         const auto c = vorrq_u16(a, b);

@@ -40,7 +40,7 @@ As an alternative you can download or clone the package folder with the scripts 
 Assuming you have a properly installed MSYS2 environment and build tools, you can build any package using the following command:
 ```
 cd ${package-name}
-MINGW_ARCH=ucrt64 makepkg-mingw -sLf
+makepkg -sLf
 ```
 After that you can install the freshly built package(s) with the following command:
 ```

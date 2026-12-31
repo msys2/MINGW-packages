@@ -119,6 +119,15 @@ function qWhich {
 	return 1
 }
 
+function qunzip {
+	if which bsdunzip > /dev/null
+	then
+		bsdunzip "${@}"
+	else
+		unzip "${@}"
+	fi
+}
+
 function showMsys2ArgConvEnv {
 	[ -n "$MSYSTEM" ] && [ -n "$MSYS2_ARG_CONV_EXCL" ]
 }
@@ -270,16 +279,28 @@ function cygwinXlaunch {
 	fi
 }
 
-function executeVncForBackgroundQemu {
+function waitForQemu {
 	sleep 2
+	for I in {1..10}
+	do
+		! [[ -f "$PIDFILE" ]] || continue
+		sleep 2
+	done
+	sleep 1
+}
+
+function executeVncForBackgroundQemu {
+	local DISPLAY=${1:-05}
+	waitForQemu
 	echo
-	toolexec gvncviewer localhost:5 2> /dev/null
+	toolexec gvncviewer localhost:$DISPLAY 2> /dev/null
 	sleep 1
 	killBackgroundQemu
 }
 
 function executeSpicyForBackgroundQemu {
-	sleep 2
+	local PORT=${1:-5905}
+	waitForQemu
 	echo
 	if [ "$BLOCK" == "DVD" ]
 	then
@@ -296,7 +317,7 @@ function executeSpicyForBackgroundQemu {
 	echo "            Escape from spice display by pressing F10 or Shift-L F12"
 	echo "%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
 	echo
-	toolexec spicy -h localhost -p 5905 2> /dev/null
+	toolexec spicy -h localhost -p $PORT 2> /dev/null
 	sleep 1
 	killBackgroundQemu
 }
@@ -463,6 +484,14 @@ function accel {
 	fi
 }
 
+function vmportoff {
+	if qemuMinVersion 10 2 90 && [[ "$ACCEL" == "whpx" ]]
+	then
+		# In Windows 10 and 11 reboot problems with vmport
+		echo "-M vmport=off"
+	fi
+}
+
 # Intended to determine absolute path for QEMU-provided firmware files only
 function firmware {
 	local FW_NAME="$1"
@@ -491,17 +520,20 @@ function firmware {
 	echo "$FW_NAME"
 }
 
-function firmwareAvailable {
-	local FWS="${@}"
-	local FW
-	for FW in $FWS
+function sizeInK {
+	local FILE="$1"
+	while [[ -L "$FILE" ]]
 	do
-		if [ ! -f "$(firmware $FW)" ]
-		then
-			echo2 "Firmware not available: '$(firmware $FW)'"
-			false
-		fi
+		FILE="$(realpath "$FILE")"
 	done
+	local BLOCKSIZE="$(stat -c%B "$FILE")"
+	local BLOCKCOUNT="$(stat -c%b "$FILE")"
+	echo $(( (BLOCKSIZE*BLOCKCOUNT)/1024 ))
+}
+
+function firmwareAvailable {
+	local FW="$1"
+	[[ -f "$(firmware $FW)" ]]
 }
 
 function audiodev {
@@ -547,23 +579,108 @@ function audioq35 {
 	audio "$DEVICE" "$DRIVER" "ich9-intel-hda"
 }
 
-function uefiForPflashParams {
+# see OVMF Flash Layout (https://github.com/tianocore/edk2/blob/master/OvmfPkg/README)
+OVMF_4M=4096 ; OVMFCODE_4M=3568
+OVMF_2M=2048 ; OVMFCODE_2M=1920
+OVMF_1M=1024 ; OVMFCODE_1M=896
+
+function varsInKForCodeOrOvmkFile {
+	local FILE="$1"
+	local SIZE=$(sizeInK "$FILE")
+	case $SIZE in
+		$OVMF_1M | $OVMFCODE_1M)
+			echo $(( OVMF_1M - OVMFCODE_1M ))
+			;;
+		$OVMF_2M | $OVMFCODE_2M)
+			echo $(( OVMF_2M - OVMFCODE_2M ))
+			;;
+		$OVMF_4M | $OVMFCODE_4M)
+			echo $(( OVMF_4M - OVMFCODE_4M ))
+			;;
+	esac
+}
+
+function codeInKForOvmkFile {
+	local FILE="$1"
+	local SIZE=$(sizeInK "$FILE")
+	case $SIZE in
+		$OVMF_1M)
+			echo $OVMFCODE_1M
+			;;
+		$OVMF_2M)
+			echo $OVMFCODE_2M
+			;;
+		$OVMF_4M)
+			echo $OVMFCODE_4M
+			;;
+	esac
+}
+
+function uefiFileForVarsDevice {
+	local VMDIR="$1" UEFITYPE="$2"
+	qemuMinVersion 10 || return 1
+	FW="" FW_CODE=""
+	if firmwareAvailable OVMF.fd
+	then
+		FW_DIST="$(firmware OVMF.fd)"
+		local CODESIZE=$(codeInKForOvmkFile "$FW_DIST")
+		local VARSSIZE=$(varsInKForCodeOrOvmkFile "$FW_DIST")
+		if [[ $UEFITYPE =~ pflash ]]
+		then
+			FW_CODE="$VMDIR/OVMF-code.fd"
+			echo2 "Using Firmware extract CODE-Firmware to VM dir:"
+			echo2 "dd if='$FW_DIST' of='$FW_CODE' bs=1K skip=$VARSSIZE count=$CODESIZE"
+			dd if="$FW_DIST" of="$FW_CODE" bs=1K skip=$VARSSIZE count=$CODESIZE 2> /dev/null
+		else
+			echo2 "Uses Firmware r/o:"
+			FW="$FW_DIST"
+		fi
+	elif firmwareAvailable edk2-x86_64-code.fd
+	then
+		FW_CODE="$(firmware edk2-x86_64-code.fd)"
+		local CODESIZE=$(sizeInK "$FW_CODE")
+		local VARSSIZE=$(varsInKForCodeOrOvmkFile "$FW_CODE")
+		if [[ $UEFITYPE =~ bios ]]
+		then
+			FW="$VMDIR/OVMF.fd"
+			echo2 "Using CODE-Firmware generate FAKE-Firmware to VM dir:"
+			echo2 "dd if='$FW_CODE' of='$FW' bs=1K seek=$VARSSIZE count=$CODESIZE"
+			dd if="$FW_CODE" of="$FW" bs=1K seek=$VARSSIZE count=$CODESIZE 2> /dev/null
+		else
+			echo2 "Use CODE-Firmware r/o:"
+		fi
+	else
+		return 1
+	fi
+	echo2
+}
+
+function determineFwVarsDist {
+	for FWV in edk2-x86_64-vars.fd edk2-i386-vars.fd
+	do
+		firmwareAvailable $FWV && FW_VARS_DIST="$(firmware $FWV)"
+	done
+	[[ -n "$FW_VARS_DIST" ]]
+}
+
+function uefiFilesForPflashDrives {
 	local VMDIR="$1" FW_DIST="" FW_VARS_DIST=""
 	FW_VARS="" FW_CODE=""
 	if firmwareAvailable OVMF.fd
 	then
 		FW_DIST="$(firmware OVMF.fd)"
+		local CODESIZE=$(codeInKForOvmkFile "$FW_DIST")
+		local VARSSIZE=$(varsInKForCodeOrOvmkFile "$FW_DIST")
 		FW_VARS="$VMDIR/OVMF-vars.fd" FW_CODE="$VMDIR/OVMF-code.fd"
-		echo2 "Extract VARS- and CODE-Firmware from '$FW' to VM dir:"
-		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-vars.fd' count=66"
-		dd bs=8192 if="$FW_DIST" of="$VMDIR/OVMF-vars.fd" count=66
-		echo2 "dd bs=8192 'if=$FW_DIST' 'of=$VMDIR/OVMF-code.fd' skip=66 count=446"
-		dd bs=8192 "if=$FW_DIST" "of=$VMDIR/OVMF-code.fd" skip=66 count=446
-	elif firmwareAvailable edk2-i386-vars.fd edk2-x86_64-code.fd
+		echo2 "Using Firmware extract VARS- and CODE-Firmware to VM dir:"
+		echo2 "dd if='$FW_DIST' of='$VMDIR/OVMF-vars.fd' bs=1K count=$VARSSIZE"
+		dd if="$FW_DIST" of="$VMDIR/OVMF-vars.fd" bs=1K count=$VARSSIZE 2> /dev/null
+		echo2 "dd if='$FW_DIST' of='$VMDIR/OVMF-code.fd' bs=1K skip=$VARSSIZE count=$CODESIZE"
+		dd if="$FW_DIST" of="$VMDIR/OVMF-code.fd" bs=1K skip=$VARSSIZE count=$CODESIZE 2> /dev/null
+	elif determineFwVarsDist && firmwareAvailable edk2-x86_64-code.fd
 	then
-		FW_VARS_DIST="$(firmware edk2-i386-vars.fd)" \
-		FW_VARS="$VMDIR/edk2-i386-vars.fd" FW_CODE="$(firmware edk2-x86_64-code.fd)"
-		echo2 "Copy VARS-Firmware '$FW_VARS_DIST' to VM dir for r/w pflash access:"
+		FW_VARS="$VMDIR/$(basename "$FW_VARS_DIST")" FW_CODE="$(firmware edk2-x86_64-code.fd)"
+		echo2 "Use CODE-Firmware r/o and copy VARS-Firmware to VM dir for r/w access:"
 		echo2 "cp -p '$FW_VARS_DIST' '$FW_VARS'"
 		cp -p "$FW_VARS_DIST" "$FW_VARS"
 	else
@@ -572,21 +689,21 @@ function uefiForPflashParams {
 	echo2
 }
 
-function uefiForBiosParam {
+function uefiFileForBios {
 	local VMDIR="$1" FW_DIST="" FW_VARS_DIST="" FW_CODE_DIST=""
 	FW=""
 	if firmwareAvailable OVMF.fd
 	then
 		FW_DIST="$(firmware OVMF.fd)"
 		FW="$VMDIR/OVMF.fd"
-		echo2 "Copy Firmware '$FW_DIST' to VM dir for r/w access:"
+		echo2 "Copy Firmware to VM dir for r/w access:"
 		echo2 "cp -p '$FW_DIST' '$FW'"
 		cp -p "$FW_DIST" "$FW"
-	elif firmwareAvailable edk2-i386-vars.fd edk2-x86_64-code.fd
+	elif determineFwVarsDist && firmwareAvailable edk2-x86_64-code.fd
 	then
-		FW_VARS_DIST="$(firmware edk2-i386-vars.fd)" FW_CODE_DIST="$(firmware edk2-x86_64-code.fd)"
+		FW_CODE_DIST="$(firmware edk2-x86_64-code.fd)"
 		FW="$VMDIR/edk2.fd"
-		echo2 "Concatenate VARS- and CODE-Firmware in VM dir for usage as bios:"
+		echo2 "Concatenate VARS- and CODE-Firmware to VM dir for complete Firmware:"
 		echo2 "cat '$FW_VARS_DIST' '$FW_CODE_DIST' > '$FW'"
 		cat "$FW_VARS_DIST" "$FW_CODE_DIST" > "$FW"
 	else
@@ -595,41 +712,54 @@ function uefiForBiosParam {
 	echo2
 }
 
-function qemuLiveDesktopUEFIPflashBlockDevices {
-	local VMDIR="$1"
-	download $LIVE_IMAGE_URL
-	testImageInDir "$VMDIR"
-	if uefiForPflashParams "$VMDIR"
+function uefiParams {
+	local UEFITYPE="$1"
+	local VMDIR="$2"
+	if [[ "$UEFITYPE" == "pflash_varsdevice" ]] && uefiFileForVarsDevice "$VMDIR" "$UEFITYPE"
 	then
-		BLOCKDEVS=(
+		UEFIPARAMS=(
+			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+		)
+	elif [[ "$UEFITYPE" == "pflash" ]] && uefiFilesForPflashDrives "$VMDIR"
+	then
+		UEFIPARAMS=(
 			-drive "file=$FW_CODE,if=pflash,format=raw,readonly=on"
 			-drive "file=$FW_VARS,if=pflash,format=raw,readonly=off"
-			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
-			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
-			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
-			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
 		)
-	else
-		return 1
+	elif [[ "$UEFITYPE" == "bios_varsdevice" ]] && uefiFileForVarsDevice "$VMDIR" "$UEFITYPE"
+	then
+		UEFIPARAMS=(
+			-bios "$FW"
+			-device "uefi-vars-x64,jsonfile=$VMDIR/uefi-vars-x64.json"
+		)
+	elif [[ "$UEFITYPE" == "bios" ]] && uefiFileForBios "$VMDIR"
+	then
+		UEFIPARAMS=(
+			-bios "$FW"
+		)
 	fi
 }
 
-function qemuLiveDesktopUEFIBiosBlockDevices {
-	local VMDIR="$1"
+function qemuLiveDesktopUEFIBlockDevices {
+	local UEFITYPE="$1"
+	local VMDIR="$2"
 	download $LIVE_IMAGE_URL
 	testImageInDir "$VMDIR"
-	if uefiForBiosParam "$VMDIR"
+	local UEFIPARAMS
+	uefiParams "$UEFITYPE" "$VMDIR"
+	if [[ -z "$UEFIPARAMS" ]]
 	then
-		BLOCKDEVS=(
-			-bios "$FW"
-			-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
-			-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
-			-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
-			-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
-		)
-	else
+		echo2 "Could not determine UEFI parameters"
 		return 1
 	fi
+	BLOCKDEVS=(
+		"${UEFIPARAMS[@]}"
+		-drive "id=hd0,if=none,file=$VMDIR/testimage.qcow2,format=qcow2"
+		-device "ide-hd,drive=hd0,bus=ide.0,bootindex=0"
+		-drive "id=cd0,if=none,file=$LIVE_IMAGE_FILE,format=raw,read-only=on"
+		-device "ide-cd,drive=cd0,bus=ide.1,bootindex=1"
+	)
 }
 
 function qemuLiveDesktopLegacyBiosBlockDevices {
@@ -643,25 +773,25 @@ function qemuLiveDesktopLegacyBiosBlockDevices {
 }
 
 function qemuLiveDesktopGTKBase {
-	execute qemu-system-x86_64 -M q35 $(accel) -m 1536 -usb -device usb-tablet \
+	execute qemu-system-x86_64 -M q35 $(accel) $(vmportoff) -m 1536 -usb -device usb-tablet \
 		-display gtk${DISPLAY_OPTS} $(audioq35 hda-micro) -boot menu=on \
 		"$@" "${BLOCKDEVS[@]}"
 }
 
 function qemuLiveDesktopSDLBase {
-	execute qemu-system-x86_64 -M q35,vmport=off $(accel) -m 1536 -usb -device usb-tablet \
+	execute qemu-system-x86_64 -M q35 $(accel) $(vmportoff) -m 1536 -usb -device usb-tablet \
 		-display sdl${DISPLAY_OPTS} $(audioq35 hda-duplex) -boot menu=on \
 		"$@" "${BLOCKDEVS[@]}"
 }
 
 function qemuLiveDesktopVNCBase {
-	execute qemu-system-x86_64 -M q35 $(accel) -m 1536 -usb -device usb-tablet -pidfile "$PIDFILE" \
+	execute qemu-system-x86_64 -M q35 $(accel) $(vmportoff) -m 1536 -usb -device usb-tablet -pidfile "$PIDFILE" \
 		-display vnc=:05 -k de $(audioq35 hda-duplex) -boot menu=on \
 		"$@" "${BLOCKDEVS[@]}" &
 }
 
 function qemuLiveDesktopSPICEBase {
-	execute qemu-system-x86_64 -M q35 $(accel) -m 1536 -pidfile "$PIDFILE" \
+	execute qemu-system-x86_64 -M q35 $(accel) $(vmportoff) -m 1536 -pidfile "$PIDFILE" \
 		-vga qxl $(audioq35 hda-micro) -boot menu=on \
 		-spice port=5905,addr=127.0.0.1,disable-ticketing=on${SPICE_OPTS} \
 		-device virtio-serial -chardev spicevmc,id=spicechannel0,name=vdagent \
@@ -671,7 +801,7 @@ function qemuLiveDesktopSPICEBase {
 
 # UEFI-Pflash-Desktop (LiveImage)
 function qemuLiveDesktopUEFI_Pflash {
-	if qemuLiveDesktopUEFIPflashBlockDevices uefi_pflash
+	if qemuLiveDesktopUEFIBlockDevices pflash uefi_pflash
 	then
 		qemuLiveDesktopGTKBase
 	fi
@@ -680,11 +810,29 @@ function qemuLiveDesktopUEFI_Pflash {
 
 # UEFI-Bios-Desktop (LiveImage)
 function qemuLiveDesktopUEFI_Bios {
-	if qemuLiveDesktopUEFIBiosBlockDevices uefi_bios
+	if qemuLiveDesktopUEFIBlockDevices bios uefi_bios
 	then
 		qemuLiveDesktopGTKBase
 	fi
 	removeDir uefi_bios
+}
+
+# GTK-UEFI-VarsDevice-Pflash-Desktop (LiveImage)
+function qemuLiveDesktopUEFI_PflashVarsDevice {
+	if qemuLiveDesktopUEFIBlockDevices pflash_varsdevice gtk_uefi_pflash_varsdevice
+	then
+		qemuLiveDesktopGTKBase
+	fi
+	removeDir gtk_uefi_pflash_varsdevice
+}
+
+# GTK-UEFI-VarsDevice-Bios-Desktop (LiveImage)
+function qemuLiveDesktopUEFI_BiosVarsDevice {
+	if qemuLiveDesktopUEFIBlockDevices bios_varsdevice gtk_uefi_bios_varsdevice
+	then
+		qemuLiveDesktopGTKBase
+	fi
+	removeDir gtk_uefi_bios_varsdevice
 }
 
 # SDL-Desktop (LiveImage)
@@ -696,7 +844,7 @@ function qemuLiveDesktopSDL {
 
 # SDL-VgaGL-UEFI-Desktop (LiveImage)
 function qemuLiveDesktopSDLVgaGl_UEFIBios {
-	if qemuLiveDesktopUEFIBiosBlockDevices sdlgl_uefibios
+	if qemuLiveDesktopUEFIBlockDevices bios sdlgl_uefibios
 	then
 		local DISPLAY_OPTS=",gl=on"
 		qemuLiveDesktopSDLBase -device virtio-vga-gl
@@ -706,7 +854,7 @@ function qemuLiveDesktopSDLVgaGl_UEFIBios {
 
 # SDL-VgaGLES-UEFIPflash-Desktop (LiveImage)
 function qemuLiveDesktopSDLVgaGlES_UEFIPflash {
-	if qemuLiveDesktopUEFIPflashBlockDevices sdlgles_uefipflash
+	if qemuLiveDesktopUEFIBlockDevices pflash sdlgles_uefipflash
 	then
 		local DISPLAY_OPTS=",gl=es"
 		qemuLiveDesktopSDLBase -device virtio-vga-gl
@@ -748,7 +896,7 @@ function qemuLiveDesktopVNC {
 
 # VNC-UEFIPflash-Desktop (LiveImage)
 function qemuLiveDesktopVNC_UEFIPflash {
-	if qemuLiveDesktopUEFIPflashBlockDevices vnc_uefipflash
+	if qemuLiveDesktopUEFIBlockDevices pflash vnc_uefipflash
 	then
 		cygwinXlaunch
 		qemuLiveDesktopVNCBase
@@ -768,7 +916,7 @@ function qemuLiveDesktopSPICE {
 
 # Spice-UEFIBios-Desktop (LiveImage)
 function qemuLiveDesktopSPICE_UEFIBios {
-	if qemuLiveDesktopUEFIBiosBlockDevices spice_uefibios
+	if qemuLiveDesktopUEFIBlockDevices bios spice_uefibios
 	then
 		cygwinXlaunch
 		qemuLiveDesktopSPICEBase
@@ -1816,7 +1964,7 @@ function qemu2016day06 {
 	cat menuet32/readme.txt
 	(
 		cd menuet32
-		bsdunzip -o -q ../M32-086.ZIP
+		qunzip -o -q ../M32-086.ZIP
 		execute $(accelQemuSystemI386) $(accel) $(audio AC97) -m 512 -drive file=M32-086.IMG,format=raw,if=floppy
 	)
 	removeDir menuet32
@@ -1830,13 +1978,18 @@ function qemu2016day07 {
 	removeDir sorry-ass
 }
 
-function qemu2016day08 {
-	download https://www.qemu-advent-calendar.org/2016/download/day08.tar.xz
+function qemu2016day08Exec {
 	# to demo resume of pminvaders, don't overwrite existing
 	local EXISTS=""
 	[ -d pminvaders ] && EXISTS=1
-	[ -z "$EXISTS" ] && tar -xf day08.tar.xz
-	cat pminvaders/description
+	if [ -z "$EXISTS" ]
+	then
+		tar -xf day08.tar.xz
+		cat pminvaders/description
+		echo ; echo "Trying to start initial..."
+	else
+		echo ; echo "Trying to start resumed..."
+	fi
 	export MSYS2_ARG_CONV_EXCL='*'
 	local DISK_IMG="pminvaders/main.raw"
 	local DISK_SIZE=$(stat -c "%s" "$DISK_IMG")
@@ -1851,7 +2004,17 @@ function qemu2016day08 {
 		-device nvdimm,id=nv2,memdev=mem2 \
 		-kernel pminvaders/vmlinuz-4.8.7 -append "root=/dev/pmem0p1 ro console=ttyS0,115200"
 	unset MSYS2_ARG_CONV_EXCL
+}
+
+function qemu2016day08 {
+	download https://www.qemu-advent-calendar.org/2016/download/day08.tar.xz
+	_R="$REMOVEEXECDIR"
+        REMOVEEXECDIR="true"
 	removeDir pminvaders
+	qemu2016day08Exec
+	qemu2016day08Exec
+	removeDir pminvaders
+	REMOVEEXECDIR="$_R"
 }
 
 function qemu2016day09 {
@@ -2181,7 +2344,7 @@ function qemu2014day08 {
 	cat qemu-xmas-uefi-zork/README
 	(
 		cd qemu-xmas-uefi-zork
-		bsdunzip -o -q ../zork1.zip
+		qunzip -o -q ../zork1.zip
 		mkdir -p zork.img/EFI/BOOT
 		mv BOOTX64.EFI zork.img/EFI/BOOT/
 		mv -f startup.nsh Frotz.efi DATA/ZORK1.DAT zork.img/
@@ -2448,6 +2611,8 @@ case $BLOCK in
 		perform qemuLiveDesktopSDLVgaGlES_UEFIPflash
 		perform qemuLiveDesktopUEFI_Bios
 		perform qemuLiveDesktopUEFI_Pflash
+		perform qemuLiveDesktopUEFI_BiosVarsDevice
+		perform qemuLiveDesktopUEFI_PflashVarsDevice
 		perform qemuLiveDesktopVNC_UEFIPflash
 		perform qemuLiveDesktopQemuGuestSupport
 		;;
