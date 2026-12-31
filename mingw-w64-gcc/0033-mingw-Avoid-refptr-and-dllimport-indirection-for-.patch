@@ -1,0 +1,188 @@
+From b6868a80006ed52be42f36cad5fcbc8d727966c0 Mon Sep 17 00:00:00 2001
+From: Zhongteng Gui <dragon-archer@outlook.com>
+Date: Wed, 23 Dec 2026 16:28:28 +0800
+Subject: [PATCH v3] mingw: Avoid refptr and dllimport indirection for native
+ TLS [PR129810]
+
+Recursive PIC address legalization can pass native TLS symbols to
+legitimize_pe_coff_symbol.  A refptr points into the PE TLS template
+rather than the current thread's instance.  A static TLS member of a
+dllimport class can also carry the DLL import flag, causing indexed
+accesses to use an __imp_ reference instead of the TLS address.
+
+Extract the underlying symbol and reject TLS before choosing either
+form of indirection.
+
+	PR target/129810
+
+gcc/ChangeLog:
+
+	* config/mingw/winnt-dll.cc (legitimize_pe_coff_symbol): Extract
+	the underlying symbol and addend.  Exclude TLS symbols from both
+	dllimport and refptr handling.
+
+gcc/testsuite/ChangeLog:
+
+	* g++.target/i386/pr129810.C: New test.
+	* gcc.target/i386/pr129810.c: New test.
+
+Signed-off-by: Zhongteng Gui <dragon-archer@outlook.com>
+---
+ gcc/config/mingw/winnt-dll.cc            | 50 ++++++++++--------------
+ gcc/testsuite/g++.target/i386/pr129810.C | 33 ++++++++++++++++
+ gcc/testsuite/gcc.target/i386/pr129810.c | 29 ++++++++++++++
+ 3 files changed, 82 insertions(+), 30 deletions(-)
+ create mode 100644 gcc/testsuite/g++.target/i386/pr129810.C
+ create mode 100644 gcc/testsuite/gcc.target/i386/pr129810.c
+
+diff --git a/gcc/config/mingw/winnt-dll.cc b/gcc/config/mingw/winnt-dll.cc
+index a28ae267fc9..98fd7d01de9 100644
+--- a/gcc/config/mingw/winnt-dll.cc
++++ b/gcc/config/mingw/winnt-dll.cc
+@@ -183,8 +183,9 @@ legitimize_dllimport_symbol (rtx symbol, bool want_reg)
+   return x;
+ }
+ 
+-/* Expand SYMBOL into its corresponding dllimport or refptr symbol.  WANT_REG
+-   is true if we require the result be a register.  */
++/* Expand ADDR using its corresponding dllimport or refptr symbol.  INREG
++   is true if we require the result be a register.  Leave TLS symbols to the
++   target's TLS address legalization.  */
+ 
+ rtx
+ legitimize_pe_coff_symbol (rtx addr, bool inreg)
+@@ -192,40 +193,29 @@ legitimize_pe_coff_symbol (rtx addr, bool inreg)
+   if (!TARGET_PECOFF)
+     return NULL_RTX;
+ 
+-  if (TARGET_DLLIMPORT_DECL_ATTRIBUTES)
++  rtx symbol = addr;
++  rtx addend = NULL_RTX;
++  if (GET_CODE (addr) == CONST && GET_CODE (XEXP (addr, 0)) == PLUS)
+     {
+-      if (GET_CODE (addr) == SYMBOL_REF && SYMBOL_REF_DLLIMPORT_P (addr))
+-	return legitimize_dllimport_symbol (addr, inreg);
+-      if (GET_CODE (addr) == CONST
+-	  && GET_CODE (XEXP (addr, 0)) == PLUS
+-	  && GET_CODE (XEXP (XEXP (addr, 0), 0)) == SYMBOL_REF
+-	  && SYMBOL_REF_DLLIMPORT_P (XEXP (XEXP (addr, 0), 0)))
+-	{
+-	  rtx t = legitimize_dllimport_symbol (XEXP (XEXP (addr, 0), 0), inreg);
+-	  return gen_rtx_PLUS (Pmode, t, XEXP (XEXP (addr, 0), 1));
+-	}
++      symbol = XEXP (XEXP (addr, 0), 0);
++      addend = XEXP (XEXP (addr, 0), 1);
+     }
+ 
+-  if (!PE_COFF_LEGITIMIZE_EXTERN_DECL (addr))
++  if (!SYMBOL_REF_P (symbol) || SYMBOL_REF_TLS_MODEL (symbol))
+     return NULL_RTX;
+ 
+-  if (GET_CODE (addr) == SYMBOL_REF
+-      && !is_imported_p (addr)
+-      && SYMBOL_REF_EXTERNAL_P (addr)
+-      && SYMBOL_REF_DECL (addr))
+-    return legitimize_pe_coff_extern_decl (addr, inreg);
++  rtx result;
++  if (TARGET_DLLIMPORT_DECL_ATTRIBUTES && SYMBOL_REF_DLLIMPORT_P (symbol))
++    result = legitimize_dllimport_symbol (symbol, inreg);
++  else if (PE_COFF_LEGITIMIZE_EXTERN_DECL (addr)
++	   && !is_imported_p (symbol)
++	   && SYMBOL_REF_EXTERNAL_P (symbol)
++	   && SYMBOL_REF_DECL (symbol))
++    result = legitimize_pe_coff_extern_decl (symbol, inreg);
++  else
++    return NULL_RTX;
+ 
+-  if (GET_CODE (addr) == CONST
+-      && GET_CODE (XEXP (addr, 0)) == PLUS
+-      && GET_CODE (XEXP (XEXP (addr, 0), 0)) == SYMBOL_REF
+-      && !is_imported_p (XEXP (XEXP (addr, 0), 0))
+-      && SYMBOL_REF_EXTERNAL_P (XEXP (XEXP (addr, 0), 0))
+-      && SYMBOL_REF_DECL (XEXP (XEXP (addr, 0), 0)))
+-    {
+-      rtx t = legitimize_pe_coff_extern_decl (XEXP (XEXP (addr, 0), 0), inreg);
+-      return gen_rtx_PLUS (Pmode, t, XEXP (XEXP (addr, 0), 1));
+-    }
+-  return NULL_RTX;
++  return addend ? gen_rtx_PLUS (Pmode, result, addend) : result;
+ }
+ 
+ #include "gt-winnt-dll.h"
+diff --git a/gcc/testsuite/g++.target/i386/pr129810.C b/gcc/testsuite/g++.target/i386/pr129810.C
+new file mode 100644
+index 00000000000..743de26b960
+--- /dev/null
++++ b/gcc/testsuite/g++.target/i386/pr129810.C
+@@ -0,0 +1,33 @@
++/* PR target/129810 */
++/* { dg-do compile { target { x86_64-*-mingw* && { ! ia32 } } } } */
++/* { dg-require-effective-target tls_native } */
++/* { dg-options "-O2" } */
++
++struct __attribute__((dllimport)) S
++{
++  static __thread unsigned int tls_values[16];
++  static unsigned int ordinary_values[16];
++};
++
++unsigned int
++read_tls (unsigned int index)
++{
++  return (S::tls_values + 8)[index];
++}
++
++void
++write_tls (unsigned int index, unsigned int value)
++{
++  (S::tls_values + 8)[index] = value;
++}
++
++unsigned int
++read_ordinary (unsigned int index)
++{
++  return (S::ordinary_values + 8)[index];
++}
++
++/* { dg-final { scan-assembler-not {__imp__ZN1S10tls_valuesE} } } */
++/* { dg-final { scan-assembler-not {\.refptr\._ZN1S10tls_valuesE} } } */
++/* { dg-final { scan-assembler {_ZN1S10tls_valuesE@secrel32} } } */
++/* { dg-final { scan-assembler {__imp__ZN1S15ordinary_valuesE} } } */
+diff --git a/gcc/testsuite/gcc.target/i386/pr129810.c b/gcc/testsuite/gcc.target/i386/pr129810.c
+new file mode 100644
+index 00000000000..1517c3f068b
+--- /dev/null
++++ b/gcc/testsuite/gcc.target/i386/pr129810.c
+@@ -0,0 +1,29 @@
++/* PR target/129810 */
++/* { dg-do compile { target { x86_64-*-mingw* && { ! ia32 } } } } */
++/* { dg-require-effective-target tls_native } */
++/* { dg-options "-O2 -mcmodel=medium" } */
++
++extern _Thread_local unsigned int tls_values[16];
++extern unsigned int ordinary_values[16];
++
++unsigned int
++read_tls (unsigned int index)
++{
++  return (tls_values + 8)[index];
++}
++
++void
++write_tls (unsigned int index, unsigned int value)
++{
++  (tls_values + 8)[index] = value;
++}
++
++unsigned int
++read_ordinary (unsigned int index)
++{
++  return (ordinary_values + 8)[index];
++}
++
++/* { dg-final { scan-assembler-not {\.refptr\.tls_values} } } */
++/* { dg-final { scan-assembler {tls_values@secrel32} } } */
++/* { dg-final { scan-assembler {\.refptr\.ordinary_values} } } */
+-- 
+2.56.1.windows.2
+
