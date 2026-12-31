@@ -1,0 +1,164 @@
+Link qdoc to the static clang and LLVM libraries
+
+qdoc was the only tool linked to libclang, clang-cpp and LLVM DLLs. FindWrapLibClang uses the
+static clang libraries only if there is no LLVM DLL, but our LLVM is built with
+LLVM_LINK_LLVM_DYLIB and always has it. libclang.a is installed as the libclang_static target.
+The static clang libraries name the LLVM DLL as their dependency, so make the LLVM target stand
+for all static LLVM libraries. LLVMSupport names the zstd DLL, use the static zstd as well.
+
+qdoc has a modified copy of clang/lib/AST/QualTypeNames.cpp which defines the same functions as
+libclangAST.a: "duplicate symbol: clang::TypeName::getFullyQualifiedType". Move the copy to its
+own namespace, so that qdoc keeps using its own version.
+
+--- a/qttools/cmake/FindWrapLibClang.cmake
++++ b/qttools/cmake/FindWrapLibClang.cmake
+@@ -195,6 +195,39 @@
+     set(__wrap_lib_clang_requested_version_found TRUE)
+ endif()
+ 
++# The LLVM package is built with LLVM_LINK_LLVM_DYLIB: libclang and clang-cpp are DLLs, and the
++# static clang libraries name the LLVM DLL instead of the LLVM components. Use libclang_static,
++# which depends on all clang libraries needed by QDoc, and let the LLVM target stand for the static
++# LLVM libraries.
++set(__qt_wraplibclang_static FALSE)
++if(NOT BUILD_SHARED_LIBS AND TARGET libclang_static AND TARGET LLVM AND TARGET LLVMSupport)
++    set(__qt_wraplibclang_static TRUE)
++    set(__qt_wraplibclang_llvm_libs "")
++    foreach(__qt_wraplibclang_lib IN LISTS LLVM_AVAILABLE_LIBS)
++        if(TARGET ${__qt_wraplibclang_lib})
++            get_target_property(__qt_wraplibclang_type ${__qt_wraplibclang_lib} TYPE)
++            if(__qt_wraplibclang_type STREQUAL "STATIC_LIBRARY")
++                list(APPEND __qt_wraplibclang_llvm_libs ${__qt_wraplibclang_lib})
++            endif()
++        endif()
++    endforeach()
++    get_target_property(__qt_wraplibclang_lib LLVMSupport LOCATION)
++    set_target_properties(LLVM PROPERTIES
++        IMPORTED_IMPLIB "${__qt_wraplibclang_lib}"
++        IMPORTED_IMPLIB_RELEASE "${__qt_wraplibclang_lib}"
++        INTERFACE_LINK_LIBRARIES "${__qt_wraplibclang_llvm_libs}")
++    if(TARGET zstd::libzstd_static)
++        get_target_property(__qt_wraplibclang_lib LLVMSupport INTERFACE_LINK_LIBRARIES)
++        string(REPLACE "zstd::libzstd_shared" "zstd::libzstd_static"
++               __qt_wraplibclang_lib "${__qt_wraplibclang_lib}")
++        set_target_properties(LLVMSupport PROPERTIES
++            INTERFACE_LINK_LIBRARIES "${__qt_wraplibclang_lib}")
++    endif()
++    unset(__qt_wraplibclang_lib)
++    unset(__qt_wraplibclang_type)
++    unset(__qt_wraplibclang_llvm_libs)
++endif()
++
+ if(TARGET libclang AND ((TARGET clang-cpp AND TARGET LLVM) OR TARGET clangHandleCXX) AND __wrap_lib_clang_requested_version_found)
+     set(WrapLibClang_FOUND TRUE)
+     if(NOT WrapLibClang_FIND_QUIETLY)
+@@ -230,11 +263,18 @@
+         # lupdate must also link to LLVM when using clang-cpp
+         set(__qt_clang_genex_condition "$<AND:$<TARGET_EXISTS:clang-cpp>,$<TARGET_EXISTS:LLVM>>")
+         set(__qt_clang_genex "$<IF:${__qt_clang_genex_condition},clang-cpp;LLVM,clangHandleCXX>")
+-        target_link_libraries(WrapLibClang::WrapLibClang
+-            INTERFACE libclang
+-            "${__qt_clang_genex}"
+-            Threads::Threads
+-            )
++        if(__qt_wraplibclang_static)
++            target_link_libraries(WrapLibClang::WrapLibClang
++                INTERFACE libclang_static
++                Threads::Threads
++                )
++        else()
++            target_link_libraries(WrapLibClang::WrapLibClang
++                INTERFACE libclang
++                "${__qt_clang_genex}"
++                Threads::Threads
++                )
++        endif()
+ 
+         foreach(version MAJOR MINOR PATCH)
+             set(QT_LIB_CLANG_VERSION_${version} ${LLVM_VERSION_${version}} CACHE STRING "" FORCE)
+@@ -248,6 +288,7 @@
+ 
+ unset(__qt_wraplibclang_max_major)
+ unset(__qt_wraplibclang_version_list)
++unset(__qt_wraplibclang_static)
+ 
+ find_package_handle_standard_args(WrapLibClang
+     REQUIRED_VARS WrapLibClang_FOUND
+--- a/qttools/src/qdoc/qdoc/src/qdoc/clang/AST/QualTypeNames.h
++++ b/qttools/src/qdoc/qdoc/src/qdoc/clang/AST/QualTypeNames.h
+@@ -34,7 +34,7 @@
+ 
+ namespace clang {
+ 
+-namespace TypeName {
++namespace QDocTypeName {
+ 
+ #if CLANG_VERSION_MAJOR >= 22
+ 
+@@ -246,7 +246,7 @@
+     // Already fully qualified
+     return Scope;
+   case NestedNameSpecifier::Kind::Namespace:
+-    return TypeName::createNestedNameSpecifier(
++    return QDocTypeName::createNestedNameSpecifier(
+         Ctx, Scope.getAsNamespaceAndPrefix().Namespace->getNamespace(),
+         WithGlobalNsPrefix);
+   case NestedNameSpecifier::Kind::Type: {
+@@ -259,7 +259,7 @@
+       TD = D->getDecl();
+     else
+       return Scope;
+-    return TypeName::createNestedNameSpecifier(Ctx, TD, /*FullyQualify=*/true,
++    return QDocTypeName::createNestedNameSpecifier(Ctx, TD, /*FullyQualify=*/true,
+                                                WithGlobalNsPrefix);
+   }
+   }
+@@ -739,14 +739,14 @@
+       // Already fully qualified
+       return Scope;
+     case NestedNameSpecifier::Namespace:
+-      return TypeName::createNestedNameSpecifier(
++      return QDocTypeName::createNestedNameSpecifier(
+           Ctx, Scope->getAsNamespace(), WithGlobalNsPrefix);
+     case NestedNameSpecifier::NamespaceAlias:
+       // Namespace aliases are only valid for the duration of the
+       // scope where they were introduced, and therefore are often
+       // invalid at the end of the TU.  So use the namespace name more
+       // likely to be valid at the end of the TU.
+-      return TypeName::createNestedNameSpecifier(
++      return QDocTypeName::createNestedNameSpecifier(
+           Ctx,
+           Scope->getAsNamespaceAlias()->getNamespace()->getCanonicalDecl(),
+           WithGlobalNsPrefix);
+@@ -771,11 +771,11 @@
+         TD = Type->getAsCXXRecordDecl();
+       }
+       if (TD) {
+-        return TypeName::createNestedNameSpecifier(Ctx, TD,
++        return QDocTypeName::createNestedNameSpecifier(Ctx, TD,
+                                                    true /*FullyQualified*/,
+                                                    WithGlobalNsPrefix);
+       } else if (const auto *TDD = dyn_cast<TypedefType>(Type)) {
+-        return TypeName::createNestedNameSpecifier(Ctx, TDD->getDecl(),
++        return QDocTypeName::createNestedNameSpecifier(Ctx, TDD->getDecl(),
+                                                    true /*FullyQualified*/,
+                                                    WithGlobalNsPrefix);
+       }
+@@ -1001,5 +1001,5 @@
+   return FQQT.getAsString(Policy);
+ }
+ 
+-}  // end namespace TypeName
++}  // end namespace QDocTypeName
+ }  // end namespace clang
+--- a/qttools/src/qdoc/qdoc/src/qdoc/clangcodeparser.cpp
++++ b/qttools/src/qdoc/qdoc/src/qdoc/clangcodeparser.cpp
+@@ -259,7 +259,7 @@
+ #else
+     policy.AnonymousTagLocations = false;
+ #endif
+-    std::string result = clang::TypeName::getFullyQualifiedName(type, declaration_context, policy);
++    std::string result = clang::QDocTypeName::getFullyQualifiedName(type, declaration_context, policy);
+     return ensureAnonymousTagKeyword(std::move(result), type);
+ }
+ 
