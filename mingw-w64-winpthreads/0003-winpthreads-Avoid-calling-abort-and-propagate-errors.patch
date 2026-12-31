@@ -1,0 +1,106 @@
+From 6db1c8415695fc08a5df358a1b25c502b88d6c54 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Pali=20Roh=C3=A1r?= <pali.rohar@gmail.com>
+Date: Sun, 20 Sep 2026 09:49:11 +0200
+Subject: [PATCH 3/3] winpthreads: Avoid calling abort() and propagate errors
+ to caller
+
+Calling abort() cause crashing of the whole process. Propagating error
+allows caller to react on the error properly.
+
+Signed-off-by: LIU Hao <lh_mouse@126.com>
+---
+ mingw-w64-libraries/winpthreads/src/misc.c   | 14 +++++---------
+ mingw-w64-libraries/winpthreads/src/thread.c | 18 +++++++++++++++---
+ 2 files changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/mingw-w64-libraries/winpthreads/src/misc.c b/mingw-w64-libraries/winpthreads/src/misc.c
+index e03b3bc9d..38222a6b9 100644
+--- a/mingw-w64-libraries/winpthreads/src/misc.c
++++ b/mingw-w64-libraries/winpthreads/src/misc.c
+@@ -387,7 +387,10 @@ static int __cdecl winpthreads_init (void) {
+    * Allocate TLS index if not allocated yet.
+    */
+   if (WinpthreadsImpl.TlsIndex == TLS_OUT_OF_INDEXES) {
+-    WinpthreadsImpl.PtrWinpthreadsTls ();
++    unsigned tlsIndex = WinpthreadsImpl.PtrWinpthreadsTls ();
++    if (tlsIndex == TLS_OUT_OF_INDEXES) {
++      return 16; /* _RT_THREAD */
++    }
+   }
+ 
+ #ifdef RUNTIME_CHECKS
+@@ -510,7 +513,7 @@ static int __cdecl winpthreads_init (void) {
+    */
+ #if defined(_MSC_VER) && !defined(__clang__) && defined(_DLL)
+   if (atexit (winpthreads_fini) != 0) {
+-    abort ();
++    return 24; /* _RT_ONEXIT */
+   }
+ #endif
+ 
+@@ -553,13 +556,6 @@ static unsigned WinpthreadsTlsInit (void) {
+     }
+   }
+ 
+-  /**
+-   * We cannot continue without TLS index.
+-   */
+-  if (WinpthreadsImpl.TlsIndex == TLS_OUT_OF_INDEXES) {
+-    abort ();
+-  }
+-
+   return WinpthreadsImpl.TlsIndex;
+ }
+ 
+diff --git a/mingw-w64-libraries/winpthreads/src/thread.c b/mingw-w64-libraries/winpthreads/src/thread.c
+index 7e15a7819..8c44ee8e7 100644
+--- a/mingw-w64-libraries/winpthreads/src/thread.c
++++ b/mingw-w64-libraries/winpthreads/src/thread.c
+@@ -879,7 +879,6 @@ __pthread_self_lite (void)
+   _pthread_v *t;
+   unsigned tlsIndex = winpthreads_tls ();
+ 
+-
+   t = (_pthread_v *) TlsGetValue (tlsIndex);
+   if (t)
+     return t;
+@@ -898,14 +897,24 @@ __pthread_self_lite (void)
+   t->sched_pol = SCHED_OTHER;
+   t->h = NULL; //GetCurrentThread();
+   if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->h, 0, FALSE, DUPLICATE_SAME_ACCESS))
+-    abort ();
++    {
++      if (t->evStart)
++        CloseHandle (t->evStart);
++      push_pthread_mem (t);
++      return NULL;
++    }
+   t->sched.sched_priority = GetThreadPriority(t->h);
+   t->ended = 0;
+   t->thread_noposix = 1;
+ 
+   /* Save for later */
+   if (!TlsSetValue(tlsIndex, t))
+-    abort ();
++    {
++      CloseHandle (t->h);
++      push_pthread_mem (t);
++      return NULL;
++    }
++
+   return t;
+ }
+ 
+@@ -1388,6 +1397,9 @@ pthread_create_wrapper (void *args)
+   struct _pthread_v *tv = (struct _pthread_v *)args;
+   unsigned tlsIndex = winpthreads_tls ();
+ 
++  if (tlsIndex == TLS_OUT_OF_INDEXES)
++    _endthreadex (128);
++
+   /* POSIX requires the floating-point environment to be inherited from the
+      creating thread.  Windows starts every thread with its own defaults
+      (x87 precision set to 53 bits, which breaks long double), and a TLS
+-- 
+2.43.0
+
