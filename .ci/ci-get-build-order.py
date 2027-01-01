@@ -1,13 +1,24 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import repeat
 
+BASH = shutil.which("bash")
 EXTRA_RE = re.compile(r"[<>=:]")  # Remove version/description
+PACKAGE_PREFIXES = {
+    "UCRT64": "mingw-w64-ucrt-x86_64",
+    "CLANG64": "mingw-w64-clang-x86_64",
+    "CLANGARM64": "mingw-w64-clang-aarch64",
+    "MINGW64": "mingw-w64-x86_64",
+    "MINGW32": "mingw-w64-i686",
+}
 
 
 @dataclass(slots=True)
@@ -23,7 +34,7 @@ def run(*args: str, **kwargs) -> str:
 
 def get_toplevel() -> str:
     path = run("git", "rev-parse", "--show-toplevel")
-    return run("cygpath", "-m", path)
+    return run("cygpath", "-m", path) if sys.platform == "win32" else path
 
 
 def get_base_ref() -> str:
@@ -58,23 +69,46 @@ def list_packages() -> list[str]:
     ]
 
 
-def get_pkginfo(package: str) -> tuple[PackageInfo, tuple[str, ...]]:
-    props = ("depends", "makedepends", "pkgname", "provides")
+def get_build_env(msystem: str | None) -> dict[str, str]:
+    if msystem is None:
+        # Keep the current environment when used by MSYS2-packages or locally.
+        return {
+            **os.environ,
+            "MINGW_PACKAGE_PREFIX": os.environ.get("MINGW_PACKAGE_PREFIX") or "mingw-w64",
+        }
+
+    # PKGBUILDs can select different dependencies and split packages per MSYSTEM.
+    package_prefix = PACKAGE_PREFIXES[msystem]
+    arch = package_prefix.rsplit("-", 1)[1]
+    host = f"{arch}-w64-mingw32"
+    prefix = f"/{msystem.lower()}"
+    # Fake /etc/msystem.d/* + /etc/makepkg_mingw.d/*.conf
+    return dict(
+        os.environ,
+        MSYSTEM=msystem,
+        CARCH=arch,
+        CHOST=host,
+        MSYSTEM_PREFIX=prefix,
+        MSYSTEM_CARCH=arch,
+        MSYSTEM_CHOST=host,
+        MINGW_CHOST=host,
+        MINGW_PREFIX=prefix,
+        MINGW_PACKAGE_PREFIX=package_prefix,
+    )
+
+
+def get_pkginfo(
+    package: str, env: dict[str, str]
+) -> tuple[PackageInfo, tuple[str, ...], list[str]]:
+    props = ("depends", "makedepends", "pkgname", "provides", "mingw_arch")
 
     # ignore potential stdout noise
-    script = f'source "{package}/PKGBUILD" >/dev/null\n'
+    script = "source ./PKGBUILD >/dev/null || exit $?\n"
 
     for prop in props:
         script += f"echo \"${{{prop}[@]}}\" && printf '\\0'\n"
 
-    shell = os.environ.get("SHELL", "bash")
-
-    # overrides for MSYS repository only
-    env = {
-        **os.environ,
-        "MINGW_PACKAGE_PREFIX": os.environ.get("MINGW_PACKAGE_PREFIX") or "mingw-w64",
-    }
-    results = run(shell, "-c", script, env=env).split("\0")[:-1]
+    results = run(BASH, "-c", script, cwd=package, env=env).split("\0")[:-1]
 
     info = {
         prop: [EXTRA_RE.split(x, 1)[0] for x in res.strip().split() if x]
@@ -84,18 +118,23 @@ def get_pkginfo(package: str) -> tuple[PackageInfo, tuple[str, ...]]:
     deps = sorted({*info["depends"], *info["makedepends"]})
     pkg = PackageInfo(package, deps)
     aliases = (package, *info["pkgname"], *info["provides"])
-    return pkg, aliases
+    return pkg, aliases, info["mingw_arch"]
 
 
 def get_build_order(
     packages: list[str],
     toadd: dict[str, PackageInfo] | None = None,
     ordered: list[str] | None = None,
+    *,
+    msystem: str | None = None,
 ) -> list[str]:
     if toadd is None or ordered is None:
         toadd, ordered = {}, []
+        env = get_build_env(msystem)
         with ThreadPoolExecutor() as pool:
-            for pkg, aliases in pool.map(get_pkginfo, packages):
+            for pkg, aliases, arches in pool.map(get_pkginfo, packages, repeat(env)):
+                if msystem and msystem.lower() not in arches:
+                    continue
                 for alias in aliases:
                     toadd[alias] = pkg
 
@@ -116,8 +155,21 @@ def get_build_order(
     return ordered
 
 
+def get_build_matrix(targets: list[str]) -> list[dict[str, str]]:
+    matrix = []
+    for msystem in PACKAGE_PREFIXES:
+        packages = get_build_order(targets, msystem=msystem)
+        if packages:
+            matrix.append({"msystem": msystem, "packages": "\n".join(packages)})
+    return matrix
+
+
 if __name__ == "__main__":
     os.chdir(get_toplevel())
+    if sys.argv[1:2] == ["--matrix"]:
+        print(json.dumps(get_build_matrix(sys.argv[2:] or list_packages())))
+        sys.exit(0)
+
     targets = sys.argv[1:] or list_packages()
     packages = "\n".join(get_build_order(targets))
     sys.stdout.buffer.write(packages.encode("utf-8"))  # Prevent CRLF newlines

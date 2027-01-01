@@ -9,21 +9,38 @@ on:
   pull_request:
 
 jobs:
-  build:
+  plan:
     if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master'}}
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream master
+        if: github.repository != 'msys2/MINGW-packages'
+        run: |
+          git remote add upstream 'https://github.com/MSYS2/MINGW-packages'
+          git fetch --quiet --no-tags upstream master
+
+      - name: Determine build order
+        id: plan
+        run: |
+          matrix=$(.ci/ci-get-build-order.py --matrix)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          [
-            { msystem: UCRT64, runner: windows-2025 },
-            { msystem: CLANG64, runner: windows-2025 },
-            { msystem: MINGW64, runner: windows-2025 },
-            { msystem: MINGW32, runner: windows-2025 },
-            { msystem: CLANGARM64, runner: windows-11-arm },
-          ]
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: ${{ matrix.msystem }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ contains(matrix.msystem, 'ARM') && 'windows-11-arm' || 'windows-2025' }}
     steps:
       - name: Gather Facts
         id: facts
@@ -37,8 +54,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: temp
-          fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
 
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
@@ -46,7 +61,7 @@ jobs:
           __SETUP_MSYS2_USE_STAGING: 'true'
         with:
           msystem: ${{ matrix.msystem }}
-          install: git python base-devel
+          install: base-devel
           update: true
           location: '${{ steps.facts.outputs.drive }}\I'
           suppress-deprecation-warnings: msystem-mingw32 msystem-mingw64
@@ -60,9 +75,11 @@ jobs:
       - name: CI-Build
         shell: msys2 {0}
         id: build
+        env:
+          PACKAGES: ${{ matrix.packages }}
         run: |
           cd "$(cygpath '${{ steps.facts.outputs.drive }}/_')"
-          MINGW_ARCH=${{ matrix.msystem }} ./.ci/ci-build.sh
+          ./.ci/ci-build.sh
 
       - name: "Upload binaries"
         if: ${{ !cancelled() }}
@@ -73,7 +90,8 @@ jobs:
           if-no-files-found: ignore
 
   check:
-    needs: [build]
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.matrix).*.msystem, 'UCRT64')
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
