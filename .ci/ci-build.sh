@@ -82,12 +82,12 @@ export MAKEPKG_LINT_PKGBUILD=1
 message 'Building packages'
 for package in "${packages[@]}"; do
     echo "::group::[build] ${package}"
-    execute 'Clear cache' pacman -Scc --noconfirm
     execute 'Fetch keys' "$DIR/fetch-validpgpkeys.sh"
     rm -rf B && cp -r "${package}" B && cd B
     message 'Building binary'
     makepkg --noconfirm --noprogressbar --nocheck --syncdeps --rmdeps --cleanbuild || failure 'Building binary failed'
     cd - > /dev/null
+    execute 'Clear cache' pacman -Scc --noconfirm
     repo-add "$PWD/artifacts/ci.db.tar.gz" "$PWD/B"/*.pkg.tar.*
     pacman -Sy
     cp "$PWD/B"/*.pkg.tar.* "$PWD/artifacts"
