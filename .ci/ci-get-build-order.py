@@ -14,6 +14,7 @@ BASH = shutil.which("bash")
 EXTRA_RE = re.compile(r"[<>=:]")  # Remove version/description
 PACKAGE_PREFIXES = {
     "UCRT64": "mingw-w64-ucrt-x86_64",
+    "UCRTARM64": "mingw-w64-ucrt-aarch64",
     "CLANG64": "mingw-w64-clang-x86_64",
     "CLANGARM64": "mingw-w64-clang-aarch64",
     "MINGW64": "mingw-w64-x86_64",
