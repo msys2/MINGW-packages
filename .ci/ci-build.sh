@@ -9,9 +9,8 @@ set -eo pipefail
 DIR="$( cd "$( dirname "$0" )" && pwd )"
 
 # Configure
+readarray -t packages <<< "${PACKAGES:?}"
 mkdir artifacts
-git remote add upstream 'https://github.com/MSYS2/MINGW-packages'
-git fetch --quiet upstream
 
 pacman --noconfirm -Fy
 
@@ -53,17 +52,6 @@ execute(){
     cd - > /dev/null
 }
 
-# Get changed packages in correct build order
-list_packages() {
-    # readarray doesn't work with a plain pipe
-    readarray -t packages < <("$DIR/ci-get-build-order.py")
-
-    # readarray returns its own exit status, if ci-get-build-order.py crashes
-    # and outputs nothing, list_packages still succeeds and reports "no changes"
-    # code below propagates exit status of the most recent process substitution ($! is a PID)
-    wait "$!"
-}
-
 pkgver_from_metadata() {
     local version
     version="$(sed -n 's/^Version[[:space:]]*:[[:space:]]*//p')"
@@ -77,38 +65,6 @@ failure() { local status="${1}"; local items=("${@:2}"); _status failure "${stat
 success() { local status="${1}"; local items=("${@:2}"); _status success "${status}." "${items[@]}"; exit 0; }
 message() { local status="${1}"; local items=("${@:2}"); _status message "${status}"  "${items[@]}"; }
 
-# Detect
-list_packages || failure 'Could not detect changed files'
-message 'Processing changes'
-
-declare -a skipped_packages=()
-for package in "${packages[@]}"; do
-    cd "${package}"
-    readarray -d $'\0' -t mingw_arch < <(\
-        set +eo pipefail
-        mingw_arch=()
-        . PKGBUILD
-        [[ "${#mingw_arch[@]}" -gt 0 ]] && printf "%s\0" "${mingw_arch[@]}"
-    )
-    if [[ ! " ${mingw_arch[*]} " =~ " ${MSYSTEM,,} " ]]; then
-        skipped_packages+=("${package}")
-    fi
-    cd - > /dev/null
-    unset package
-done
-
-for package in "${skipped_packages[@]}"; do
-    for i in "${!packages[@]}"; do
-        if [[ "${packages[i]}" == "${package}" ]]; then
-            # unquoted undergoes pathname expansion
-            unset 'packages[i]'
-        fi
-    done
-    unset package
-done
-
-[ "${#packages[@]}" -eq 0 ] && success 'No changes in package recipes'
-
 # Build
 message 'Building packages' "${packages[@]}"
 
@@ -116,9 +72,6 @@ message 'Adding an empty local repository'
 repo-add "$PWD/artifacts/ci.db.tar.gz"
 sed -i '1s|^|[ci]\nServer = file://'"$PWD"'/artifacts/\nSigLevel = Never\n|' /etc/pacman.conf
 pacman -Sy
-
-# Remove git and python
-pacman -R --recursive --unneeded --noconfirm --noprogressbar git python
 
 # Install ntldd
 pacman -S --needed --noconfirm ${MINGW_PACKAGE_PREFIX}-ntldd
@@ -129,12 +82,12 @@ export MAKEPKG_LINT_PKGBUILD=1
 message 'Building packages'
 for package in "${packages[@]}"; do
     echo "::group::[build] ${package}"
-    execute 'Clear cache' pacman -Scc --noconfirm
     execute 'Fetch keys' "$DIR/fetch-validpgpkeys.sh"
     rm -rf B && cp -r "${package}" B && cd B
     message 'Building binary'
     makepkg --noconfirm --noprogressbar --nocheck --syncdeps --rmdeps --cleanbuild || failure 'Building binary failed'
     cd - > /dev/null
+    execute 'Clear cache' pacman -Scc --noconfirm
     repo-add "$PWD/artifacts/ci.db.tar.gz" "$PWD/B"/*.pkg.tar.*
     pacman -Sy
     cp "$PWD/B"/*.pkg.tar.* "$PWD/artifacts"
