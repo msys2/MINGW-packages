@@ -81,7 +81,6 @@ depends=(
   "${MINGW_PACKAGE_PREFIX}-zlib"
   "${MINGW_PACKAGE_PREFIX}-zstd"
 )
-
 options=('!emptydirs')
 source=(
   "https://download.qemu.org/${_tarname}.tar.xz"{,.sig}
@@ -146,105 +145,75 @@ build() {
   fi
 }
 
-makeinstall() {
-  cd "${srcdir}"/build-${MSYSTEM}
-
-  # Install to "${pkgdir}"
-  make DESTDIR="${pkgdir}" install
-
-  # ${MINGW_PREFIX} was installed somewhere below "${pkgdir}", determine ...
-  local P_INSTALL=$(find "${pkgdir}" -name "$(basename ${MINGW_PREFIX})" -type d)
-  # Move directly to "${pkgdir}", if not already there
-  [ -d "${pkgdir}"/${MINGW_PREFIX} ] || mv -v "$P_INSTALL" "${pkgdir}"/
-
-  # To enable usage relative paths for next operations
-  cd "${pkgdir}"/${MINGW_PREFIX}
-
-  # Move content to standard dirs in share/
-  mkdir -pv share/qemu/icons
-  mv -v share/qemu/icons share/
-  mkdir -pv share/qemu/applications
-  mv -v share/qemu/applications share/
+_pick() {
+  local p="$1" f d; shift
+  for f; do
+    d="${srcdir}/${p}/${f}"
+    mkdir -vp "$(dirname "${d}")"
+    mv -v "${f}" "${d}"
+    rmdir -vp --ignore-fail-on-non-empty "$(dirname "${f}")"
+  done
 }
 
-makeinstallpkg() {
-  local _pkg=$1
-
-  makeinstall
-
-  echo
-  echo "Split installation into partitions"
-
-  cd "${pkgdir}"
-
-  # Start with all content in qemu partition
-  local _qemu=qemu/${MINGW_PREFIX}
-  mkdir -pv qemu
-  mv -v ./${MINGW_PREFIX} qemu/
-
-  # Move to qemu-guest-agent partition
-  local _qemu_ga=qemu-guest-agent/${MINGW_PREFIX}
-  mkdir -pv ${_qemu_ga}/bin ${_qemu_ga}/share/man/man7 ${_qemu_ga}/share/man/man8
-  mv -v ${_qemu}/bin/qemu-ga.exe  ${_qemu_ga}/bin/
-  mv -v ${_qemu}/share/man/man8/qemu-ga.8 ${_qemu_ga}/share/man/man8/
-  mv -v ${_qemu}/share/man/man7/qemu-ga-ref.7 ${_qemu_ga}/share/man/man7/
-
-  # Move to qemu-image-util partition
-  local _qemu_img=qemu-image-util/${MINGW_PREFIX}
-  mkdir -pv ${_qemu_img}/bin ${_qemu_img}/share/man/man1
-  mv -v ${_qemu}/bin/qemu-img.exe  ${_qemu_img}/bin/
-  mv -v ${_qemu}/share/man/man1/qemu-img.1 ${_qemu_img}/share/man/man1/
-
-  # Move to qemu-common partition
-  local _qemu_com=qemu-common/${MINGW_PREFIX}
-  mkdir -pv ${_qemu_com}/share/doc
-  mv -v ${_qemu}/share/doc/qemu  ${_qemu_com}/share/doc/
-  mkdir -pv ${_qemu_com}/share/licenses/qemu
-  find ${_qemu}/share -type f -iname "*license*" -exec mv -v {} ${_qemu_com}/share/licenses/qemu/ \;
-
-  # Select requested partition and remove other partitions
-  echo
-  echo "Select partition ${_pkg} for packaging"
-  mv -v ${_pkg}/${MINGW_PREFIX} ./
-  rm -rf ${_qemu} ${_qemu_ga} ${_qemu_img} ${_qemu_com}
-
-  cd ./${MINGW_PREFIX}
+_install() {
+  mkdir -p "${pkgdir}${MINGW_PREFIX}"
+  mv -v "${pkgname#${MINGW_PACKAGE_PREFIX}-}"/* "${pkgdir}${MINGW_PREFIX}"
 }
 
 package_qemu() {
   # Split package depends
   depends+=(
-    "${MINGW_PACKAGE_PREFIX}-qemu-common"
-    "${MINGW_PACKAGE_PREFIX}-qemu-guest-agent"
-    "${MINGW_PACKAGE_PREFIX}-qemu-image-util"
+    "${MINGW_PACKAGE_PREFIX}-qemu-common=${pkgver}-${pkgrel}"
+    "${MINGW_PACKAGE_PREFIX}-qemu-guest-agent=${pkgver}-${pkgrel}"
+    "${MINGW_PACKAGE_PREFIX}-qemu-image-util=${pkgver}-${pkgrel}"
   )
   optdepends=(
     "${MINGW_PACKAGE_PREFIX}-spice-gtk: Contains spicy. For connections to QEMU SPICE server"
     "${MINGW_PACKAGE_PREFIX}-virt-viewer: Contains remote-viewer. For connections to QEMU SPICE or VNC server"
   )
 
-  makeinstallpkg qemu
+  make -C "build-${MSYSTEM}" DESTDIR="${pkgdir}" install
+
+  # Meson stages the full Windows prefix, e.g. I/msys64/clang64.
+  if [[ ! -d "${pkgdir}${MINGW_PREFIX}" ]]; then
+    mv -v "$(find "${pkgdir}" -type d -name "${MINGW_PREFIX#/}" -prune)" "${pkgdir}/"
+  fi
 
   # Fix firmware descriptors
   # see https://bugzilla.redhat.com/show_bug.cgi?id=1728652#c7
-  mkdir -pv share/qemu/firmware
-  find share/qemu/firmware -type f -exec \
-    sed -i "s%\(\"filename\"\s*:\s*\"\).*edk2%\1${MINGW_PREFIX}/share/qemu/edk2%" {} \;
+  sed -i "s%\(\"filename\"\s*:\s*\"\).*edk2%\1${MINGW_PREFIX}/share/qemu/edk2%" \
+    "${pkgdir}${MINGW_PREFIX}/share/qemu/firmware/"*.json
 
-  # Install tcg plugins to lib/qemu/plugins
-  mkdir -pv lib/qemu/plugins/test lib/qemu/plugins/contrib
-  install -t lib/qemu/plugins/test "${srcdir}"/build-${MSYSTEM}/tests/tcg/plugins/*.dll
-  install -t lib/qemu/plugins/contrib "${srcdir}"/build-${MSYSTEM}/contrib/plugins/*.dll
+  # Install TCG plugins
+  install -Dm755 "build-${MSYSTEM}/tests/tcg/plugins/"*.dll -t "${pkgdir}${MINGW_PREFIX}/lib/qemu/plugins/test/"
+  install -Dm755 "build-${MSYSTEM}/contrib/plugins/"*.dll -t "${pkgdir}${MINGW_PREFIX}/lib/qemu/plugins/contrib/"
 
   echo "TODO Remove WA for edk2-i386-vars.fd as soon as"
   echo "     https://gitlab.com/qemu-project/qemu/-/work_items/4883 is solved"
-  if [[ -f share/qemu/edk2-i386-vars.fd ]]
+  if [[ -f "${pkgdir}${MINGW_PREFIX}/share/qemu/edk2-i386-vars.fd" ]]
   then
     echo "edk2-i386-vars.fd was installed by make install: remove WA"
   else
     echo "edk2-i386-vars.fd is missing after make install, using downloaded..."
-    cp -pv "${srcdir}"/edk2-i386-vars.fd share/qemu/
+    install -Dm644 edk2-i386-vars.fd -t "${pkgdir}${MINGW_PREFIX}/share/qemu/"
   fi
+
+  cd "${pkgdir}${MINGW_PREFIX}"
+
+  # QEMU installs desktop files and icons under --datadir.
+  mv share/qemu/{icons,applications} share/
+  mkdir -p share/licenses/qemu
+  mv share/qemu/*license*.txt share/licenses/qemu/
+
+  _pick qemu-common share/doc/qemu/
+  _pick qemu-common share/licenses/qemu/
+
+  _pick qemu-guest-agent bin/qemu-ga.exe
+  _pick qemu-guest-agent share/man/man7/qemu-ga-ref.7
+  _pick qemu-guest-agent share/man/man8/qemu-ga.8
+
+  _pick qemu-image-util bin/qemu-img.exe
+  _pick qemu-image-util share/man/man1/qemu-img.1
 }
 
 package_qemu-common() {
@@ -253,39 +222,31 @@ package_qemu-common() {
     "${MINGW_PACKAGE_PREFIX}-gtk-vnc: Provides gvncviewer for the examples"
   )
 
-  makeinstallpkg qemu-common
-
-  # Add all licenses found in qemu sources to share/licences/qemu/
-  mkdir -pv share/licenses/qemu
-  tar -C "${srcdir}"/${_tarname} -c $(
-    cd "${srcdir}"/${_tarname} &&
-      find -iname "*COPYING*" -or -iname "*LICENSE*" |
-      grep -v "\s" |
-      egrep -v "meson.(test|msi|doc)" |
-      egrep -v "(license.c|relicense.pl|license.doctree|LicenseCheck)"
-    ) | tar -C share/licenses/qemu -xv
+  _install
 
   # Add msys2 docs
-  install -v -Dm644 -t share/doc/qemu/ "${srcdir}"/msys2.readme.txt
-  install -v -Dm644 -t share/doc/qemu/ "${srcdir}"/msys2.qemu-guest-agent.txt
-  install -v -Dm755 -t share/doc/qemu/ "${srcdir}"/msys2.examples.tests.sh
+  install -Dm644 msys2.*.txt -t "${pkgdir}${MINGW_PREFIX}/share/doc/qemu/"
+  install -Dm755 msys2.examples.tests.sh -t "${pkgdir}${MINGW_PREFIX}/share/doc/qemu/"
+
+  # Include licenses from QEMU and its bundled components.
+  # Skip false matches and keep source paths to avoid license name clashes.
+  cd "${_tarname}"
+  find . \( -iname '*COPYING*' -o -iname '*LICENSE*' \) -print0 |
+    grep -zEv 'meson/(test|msi|doc)|license\.c|relicense\.pl|license\.doctree|LicenseCheck' |
+    xargs -0 cp -a --parents -t "${pkgdir}${MINGW_PREFIX}/share/licenses/qemu/"
 }
 
 package_qemu-guest-agent() {
   depends=(
     "${MINGW_PACKAGE_PREFIX}-cc-libs"
     "${MINGW_PACKAGE_PREFIX}-glib2"
-  )
-  # Split package depends
-  depends+=(
-    "${MINGW_PACKAGE_PREFIX}-qemu-common"
+    "${MINGW_PACKAGE_PREFIX}-qemu-common=${pkgver}-${pkgrel}"
   )
 
-  makeinstallpkg qemu-guest-agent
+  _install
 
   # Upstream doesn't install, but creates qga.msi which contains these
-  install -v -Dm644 -t bin/ "${srcdir}"/build-${MSYSTEM}/qga/vss-win32/qga-vss.dll
-  install -v -Dm644 -t bin/ "${srcdir}"/build-${MSYSTEM}/qga/vss-win32/qga-vss.tlb
+  install -Dm644 "build-${MSYSTEM}/qga/vss-win32/"qga-vss.{tlb,dll} -t "${pkgdir}${MINGW_PREFIX}/bin/"
 }
 
 package_qemu-image-util() {
@@ -297,15 +258,12 @@ package_qemu-image-util() {
     "${MINGW_PACKAGE_PREFIX}-libnfs"
     "${MINGW_PACKAGE_PREFIX}-libssh"
     "${MINGW_PACKAGE_PREFIX}-libwinpthread"
+    "${MINGW_PACKAGE_PREFIX}-qemu-common=${pkgver}-${pkgrel}"
     "${MINGW_PACKAGE_PREFIX}-zlib"
     "${MINGW_PACKAGE_PREFIX}-zstd"
   )
-  # Split package depends
-  depends+=(
-    "${MINGW_PACKAGE_PREFIX}-qemu-common"
-  )
 
-  makeinstallpkg qemu-image-util
+  _install
 }
 
 # template start; name=mingw-w64-splitpkg-wrappers; version=1.0;
