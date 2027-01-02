@@ -1,0 +1,261 @@
+--- a/Source/WebCore/accessibility/atspi/AccessibilityAtspi.h
++++ b/Source/WebCore/accessibility/atspi/AccessibilityAtspi.h
+@@ -120,7 +120,7 @@
+     void cacheUpdateTimerFired();
+     void cacheClearTimerFired();
+ 
+-    bool shouldEmitSignal(const char* interface, const char* name, const char* detail = "");
++    bool shouldEmitSignal(const char* interfaceName, const char* name, const char* detail = "");
+ 
+ #if ENABLE(DEVELOPER_MODE)
+     void notify(AccessibilityObjectAtspi&, const char*, NotificationObserverParameter) const;
+--- a/Source/WebCore/accessibility/AXObjectCache.h
++++ b/Source/WebCore/accessibility/AXObjectCache.h
+@@ -40,6 +40,7 @@
+ #include <wtf/HashMap.h>
+ #include <wtf/HashSet.h>
+ #include <wtf/ListHashSet.h>
++#include <wtf/ProcessID.h>
+ #include <wtf/WeakHashMap.h>
+ #include <wtf/WeakHashSet.h>
+ #include <wtf/WeakListHashSet.h>
+@@ -119,7 +120,7 @@
+     {
+         for (const String& warning : warnings)
+             SAFE_FPRINTF(stderr, "WARNING: %s\n", warning.utf8());
+-        SAFE_FPRINTF(stderr, "==AX Trees (PID %d)==\n%s\n%s\n", getpid(), liveTree.utf8(), isolatedTree.utf8());
++        SAFE_FPRINTF(stderr, "==AX Trees (PID %d)==\n%s\n%s\n", getCurrentProcessID(), liveTree.utf8(), isolatedTree.utf8());
+     }
+ };
+ 
+--- a/Source/JavaScriptCore/bytecode/ValueProfile.h
++++ b/Source/JavaScriptCore/bytecode/ValueProfile.h
+@@ -112,10 +112,10 @@
+             JSValue value = JSValue::decode(m_buckets[i]);
+             if (!!value) {
+                 if (first) {
+-                    out.printf(": ");
++                    out.print(": ");
+                     first = false;
+                 } else
+-                    out.printf(", ");
++                    out.print(", ");
+                 out.print(value);
+             }
+         }
+--- a/Source/WebKit/WebKitPrefix.h
++++ b/Source/WebKit/WebKitPrefix.h
+@@ -31,6 +31,10 @@
+ #endif
+ 
+ #include <wtf/Platform.h>
++#if OS(WINDOWS)
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#endif
+ 
+ #if PLATFORM(COCOA)
+ 
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -1173,6 +1173,9 @@
+ // when needed, see http://support.microsoft.com/kb/100775.
+ // By touching every page up to the stack limit with a dummy operation,
+ // we force the system to move the guard page, and commit memory.
++#if defined(__clang__)
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
+ 
+ static void preCommitStackMemory(void* stackLimit)
+ {
+--- a/Source/JavaScriptCore/tools/JSDollarVM.cpp
++++ b/Source/JavaScriptCore/tools/JSDollarVM.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "config.h"
+ #include "JSDollarVM.h"
++#if defined(__clang__)
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
+ 
+ #include "AccessCase.h"
+ #include "ArrayPrototype.h"
+--- a/Source/WTF/wtf/Fnmatch.h
++++ b/Source/WTF/wtf/Fnmatch.h
+@@ -2,6 +2,11 @@
+  * Supports the wildcard syntax used by WebKit and xdgmime.
+  */
+ #pragma once
++#if defined(__clang__)
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wunsafe-buffer-usage"
++#endif
++
+ 
+ #if defined(_WIN32)
+ static inline int wtfFnmatchMatchBracket(const char** pattern, unsigned char character)
+@@ -78,3 +83,7 @@
+ #else
+ #include <fnmatch.h>
+ #endif
++
++#if defined(__clang__)
++#pragma clang diagnostic pop
++#endif
+--- a/Source/WebCore/accessibility/atspi/AccessibilityAtspi.cpp
++++ b/Source/WebCore/accessibility/atspi/AccessibilityAtspi.cpp
+@@ -256,10 +256,10 @@
+     addResult.iterator->value = g_dbus_connection_signal_subscribe(m_connection.get(), nullptr, "org.freedesktop.DBus", "NameOwnerChanged", nullptr, dbusName,
+         G_DBUS_SIGNAL_FLAGS_MATCH_ARG0_NAMESPACE, [](GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar*, GVariant* parameters, gpointer userData) {
+             auto& atspi = *static_cast<AccessibilityAtspi*>(userData);
+-            const char* interface;
++            const char* interfaceName;
+             const char* oldName;
+             const char* newName;
+-            g_variant_get(parameters, "(&s&s&s)", &interface, &oldName, &newName);
++            g_variant_get(parameters, "(&s&s&s)", &interfaceName, &oldName, &newName);
+             if (*oldName != '\0' && *newName == '\0')
+                 atspi.removeClient(oldName);
+         }, this, nullptr);
+@@ -281,7 +281,7 @@
+     m_cacheClearTimer.startOneShot(10_s);
+ }
+ 
+-bool AccessibilityAtspi::shouldEmitSignal(const char* interface, const char* name, const char* detail)
++bool AccessibilityAtspi::shouldEmitSignal(const char* interfaceName, const char* name, const char* detail)
+ {
+     // Always emit signals if we couldn't connect to the registry.
+     if (!m_registry)
+@@ -290,7 +290,7 @@
+     if (m_eventListeners.isEmpty())
+         return false;
+ 
+-    const char* needle[4] = { interface, name, detail, nullptr };
++    const char* needle[4] = { interfaceName, name, detail, nullptr };
+     for (const auto& listeners : m_eventListeners.values()) {
+         auto result = listeners.findIf([&](const GUniquePtr<char*>& event) {
+             return eventIsSubtype(const_cast<char**>(needle), event.get());
+@@ -337,8 +337,8 @@
+ 
+     ensureCache();
+     String path = makeString("/org/a11y/webkit/accessible/"_s, makeStringByReplacingAll(createVersion4UUIDString(), '-', '_'));
+-    auto registeredObjects = WTF::map<3>(interfaces, [&](auto& interface) -> unsigned {
+-        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interface.first, interface.second, &rootObject, nullptr, nullptr);
++    auto registeredObjects = WTF::map<3>(interfaces, [&](auto& interfaceName) -> unsigned {
++        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interfaceName.first, interfaceName.second, &rootObject, nullptr, nullptr);
+     });
+     m_rootObjects.add(&rootObject, WTF::move(registeredObjects));
+     String reference = makeString(m_busName, ':', path);
+@@ -378,8 +378,8 @@
+ 
+     ensureCache();
+     String path = makeString("/org/a11y/atspi/accessible/"_s, makeStringByReplacingAll(createVersion4UUIDString(), '-', '_'));
+-    auto registeredObjects = WTF::map<7>(interfaces, [&](auto& interface) -> unsigned {
+-        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interface.first, interface.second, &atspiObject, nullptr, nullptr);
++    auto registeredObjects = WTF::map<7>(interfaces, [&](auto& interfaceName) -> unsigned {
++        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interfaceName.first, interfaceName.second, &atspiObject, nullptr, nullptr);
+     });
+     m_atspiObjects.add(&atspiObject, WTF::move(registeredObjects));
+ 
+@@ -425,8 +425,8 @@
+         return { };
+ 
+     String path = makeString("/org/a11y/atspi/accessible/"_s, makeStringByReplacingAll(createVersion4UUIDString(), '-', '_'));
+-    auto registeredObjects = WTF::map<1>(interfaces, [&](auto& interface) -> unsigned {
+-        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interface.first, interface.second, &atspiObject, nullptr, nullptr);
++    auto registeredObjects = WTF::map<1>(interfaces, [&](auto& interfaceName) -> unsigned {
++        return g_dbus_connection_register_object(m_connection.get(), path.utf8().data(), interfaceName.first, interfaceName.second, &atspiObject, nullptr, nullptr);
+     });
+     m_atspiHyperlinks.add(&atspiObject, WTF::move(registeredObjects));
+ 
+--- a/Source/WebCore/accessibility/atspi/AccessibilityObjectCollectionAtspi.cpp
++++ b/Source/WebCore/accessibility/atspi/AccessibilityObjectCollectionAtspi.cpp
+@@ -120,9 +120,9 @@
+     }
+     roles.type = static_cast<Atspi::CollectionMatchType>(rolesMatchType);
+ 
+-    const char* interface;
+-    while (g_variant_iter_next(interfacesIter.get(), "&s", &interface))
+-        interfaces.value.append(String::fromUTF8(interface));
++    const char* interfaceName;
++    while (g_variant_iter_next(interfacesIter.get(), "&s", &interfaceName))
++        interfaces.value.append(String::fromUTF8(interfaceName));
+     interfaces.type = static_cast<Atspi::CollectionMatchType>(interfacesMatchType);
+ }
+ 
+@@ -131,32 +131,32 @@
+     if (interfaces.value.isEmpty())
+         return true;
+ 
+-    auto matchInterface = [&](const String& interface) {
+-        if (interface == "accessible"_s)
++    auto matchInterface = [&](const String& interfaceName) {
++        if (interfaceName == "accessible"_s)
+             return axObject.interfaces().contains(Interface::Accessible);
+-        if (interface == "action"_s)
++        if (interfaceName == "action"_s)
+             return axObject.interfaces().contains(Interface::Action);
+-        if (interface == "component"_s)
++        if (interfaceName == "component"_s)
+             return axObject.interfaces().contains(Interface::Component);
+-        if (interface == "text"_s)
++        if (interfaceName == "text"_s)
+             return axObject.interfaces().contains(Interface::Text);
+-        if (interface == "hypertext"_s)
++        if (interfaceName == "hypertext"_s)
+             return axObject.interfaces().contains(Interface::Hypertext);
+-        if (interface == "hyperlink"_s)
++        if (interfaceName == "hyperlink"_s)
+             return axObject.interfaces().contains(Interface::Hyperlink);
+-        if (interface == "image"_s)
++        if (interfaceName == "image"_s)
+             return axObject.interfaces().contains(Interface::Image);
+-        if (interface == "selection"_s)
++        if (interfaceName == "selection"_s)
+             return axObject.interfaces().contains(Interface::Selection);
+-        if (interface == "table"_s)
++        if (interfaceName == "table"_s)
+             return axObject.interfaces().contains(Interface::Table);
+-        if (interface == "tablecell"_s)
++        if (interfaceName == "tablecell"_s)
+             return axObject.interfaces().contains(Interface::TableCell);
+-        if (interface == "value"_s)
++        if (interfaceName == "value"_s)
+             return axObject.interfaces().contains(Interface::Value);
+-        if (interface == "document"_s)
++        if (interfaceName == "document"_s)
+             return axObject.interfaces().contains(Interface::Document);
+-        if (interface == "collection"_s)
++        if (interfaceName == "collection"_s)
+             return axObject.interfaces().contains(Interface::Collection);
+         return false;
+     };
+@@ -166,22 +166,22 @@
+     case Atspi::CollectionMatchType::MatchEmpty:
+         return false;
+     case Atspi::CollectionMatchType::MatchAll:
+-        for (const auto& interface : interfaces.value) {
+-            if (!matchInterface(interface))
++        for (const auto& interfaceName : interfaces.value) {
++            if (!matchInterface(interfaceName))
+                 return false;
+         }
+ 
+         return true;
+     case Atspi::CollectionMatchType::MatchAny:
+-        for (const auto& interface : interfaces.value) {
+-            if (matchInterface(interface))
++        for (const auto& interfaceName : interfaces.value) {
++            if (matchInterface(interfaceName))
+                 return true;
+         }
+ 
+         return false;
+     case Atspi::CollectionMatchType::MatchNone:
+-        for (const auto& interface : interfaces.value) {
+-            if (matchInterface(interface))
++        for (const auto& interfaceName : interfaces.value) {
++            if (matchInterface(interfaceName))
+                 return false;
+         }
+ 

@@ -1,0 +1,225 @@
+--- a/Source/WTF/wtf/PlatformUse.h
++++ b/Source/WTF/wtf/PlatformUse.h
+@@ -178,3 +178,3 @@
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if (PLATFORM(GTK) || PLATFORM(WPE)) && !OS(WINDOWS)
+ #define USE_UNIX_DOMAIN_SOCKETS 1
+ #endif
+--- a/Source/WebCore/SourcesGTK.txt
++++ b/Source/WebCore/SourcesGTK.txt
+@@ -107,6 +107,5 @@
+ platform/text/hyphen/HyphenationLibHyphen.cpp
+ 
+ platform/unix/LoggingUnix.cpp
+-platform/unix/SharedMemoryUnix.cpp
+ 
+ platform/xdg/MIMETypeRegistryXdg.cpp
+--- a/Source/WebCore/PlatformGTK.cmake
++++ b/Source/WebCore/PlatformGTK.cmake
+@@ -5,6 +5,11 @@
+ include(platform/Skia.cmake)
+ include(platform/Soup.cmake)
+ include(platform/TextureMapper.cmake)
++if (WIN32)
++    list(APPEND WebCore_SOURCES platform/win/SharedMemoryWin.cpp)
++else ()
++    list(APPEND WebCore_SOURCES platform/unix/SharedMemoryUnix.cpp)
++endif ()
+ 
+ list(APPEND WebCore_UNIFIED_SOURCE_LIST_FILES
+     "SourcesGTK.txt"
+--- a/Source/WebCore/platform/win/SharedMemoryWin.cpp
++++ b/Source/WebCore/platform/win/SharedMemoryWin.cpp
+@@ -0,0 +1,95 @@
++/*
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDER AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "SharedMemory.h"
++
++#if OS(WINDOWS)
++
++#include <windows.h>
++#include <wtf/StdLibExtras.h>
++#include <wtf/win/Win32Handle.h>
++
++namespace WebCore {
++
++RefPtr<SharedMemory> SharedMemory::allocate(size_t size)
++{
++    if (!size)
++        return nullptr;
++
++    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
++        static_cast<DWORD>(static_cast<uint64_t>(size) >> 32),
++        static_cast<DWORD>(size), nullptr);
++    if (!mapping)
++        return nullptr;
++
++    void* data = MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size);
++    if (!data) {
++        CloseHandle(mapping);
++        return nullptr;
++    }
++
++    RefPtr<SharedMemory> instance = adoptRef(new SharedMemory());
++    instance->m_data = data;
++    instance->m_size = size;
++    instance->m_handle = Win32Handle::adopt(mapping);
++    return instance;
++}
++
++RefPtr<SharedMemory> SharedMemory::map(Handle&& handle, Protection protection, CopyOnWrite copyOnWrite)
++{
++    DWORD access = copyOnWrite == CopyOnWrite::Yes ? FILE_MAP_COPY
++        : protection == Protection::ReadOnly ? FILE_MAP_READ : FILE_MAP_WRITE;
++    void* data = MapViewOfFile(handle.m_handle.get(), access, 0, 0, handle.size());
++    if (!data)
++        return nullptr;
++
++    RefPtr<SharedMemory> instance = adoptRef(new SharedMemory());
++    instance->m_data = data;
++    instance->m_size = handle.size();
++    instance->m_handle = WTF::move(handle.m_handle);
++    return instance;
++}
++
++SharedMemory::~SharedMemory()
++{
++    if (m_data)
++        UnmapViewOfFile(m_data);
++}
++
++auto SharedMemory::createHandle(Protection protection) -> std::optional<Handle>
++{
++    if (!m_handle)
++        return std::nullopt;
++
++    HANDLE duplicatedHandle = INVALID_HANDLE_VALUE;
++    DWORD access = protection == Protection::ReadOnly ? FILE_MAP_READ : FILE_MAP_READ | FILE_MAP_WRITE;
++    if (!DuplicateHandle(GetCurrentProcess(), m_handle.get(), GetCurrentProcess(), &duplicatedHandle, access, FALSE, 0))
++        return std::nullopt;
++    return Handle(Win32Handle::adopt(duplicatedHandle), m_size);
++}
++
++} // namespace WebCore
++
++#endif // OS(WINDOWS)
+
+--- a/Source/WebKit/PlatformGTK.cmake
++++ b/Source/WebKit/PlatformGTK.cmake
+@@ -35,10 +35,10 @@
+ add_definitions(-DPKGLIBEXECDIR="${LIBEXEC_INSTALL_DIR}")
+ add_definitions(-DLOCALEDIR="${CMAKE_INSTALL_FULL_LOCALEDIR}")
+-add_definitions(-DDATADIR="${CMAKE_INSTALL_FULL_DATADIR}")
++add_definitions(-DWEBKIT_DATADIR="${CMAKE_INSTALL_FULL_DATADIR}")
+ add_definitions(-DLIBDIR="${LIB_INSTALL_DIR}")
+ add_definitions(-DPKGLIBDIR="${LIB_INSTALL_DIR}/webkit${WEBKITGTK_API_INFIX}gtk-${WEBKITGTK_API_VERSION}")
+ 
+-if (NOT DEVELOPER_MODE AND NOT CMAKE_SYSTEM_NAME MATCHES "Darwin")
++if (NOT DEVELOPER_MODE AND NOT CMAKE_SYSTEM_NAME MATCHES "Darwin" AND NOT CMAKE_HOST_WIN32)
+     WEBKIT_ADD_TARGET_PROPERTIES(WebKit LINK_FLAGS "-Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/webkitglib-symbols.map")
+     set_property(TARGET WebKit APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/webkitglib-symbols.map")
+ endif ()
+@@ -47,10 +47,46 @@
+     "SourcesGTK.txt"
+ )
+ 
+-list(APPEND WebKit_LIBRARIES
+-    GLib::GioUnix
+-    GLib::Module
+-)
++if (CMAKE_HOST_WIN32)
++    list(APPEND WebKit_SOURCES
++        Platform/IPC/win/ConnectionWin.cpp
++        Platform/IPC/win/IPCSemaphoreWin.cpp
++        Platform/IPC/win/ArgumentCodersWin.cpp
++    )
++else ()
++    list(APPEND WebKit_SOURCES
++        Platform/IPC/glib/ConnectionGLib.cpp
++        Platform/IPC/unix/ArgumentCodersUnix.cpp
++        Platform/IPC/unix/IPCSemaphoreUnix.cpp
++        Platform/IPC/unix/IPCUtilitiesUnix.cpp
++    )
++endif ()
++
++if (CMAKE_HOST_WIN32)
++    list(APPEND WebKit_SOURCES UIProcess/Launcher/win/ProcessLauncherWin.cpp)
++else ()
++    list(APPEND WebKit_SOURCES
++        UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
++        UIProcess/Launcher/glib/BubblewrapLauncher.cpp
++        UIProcess/Launcher/glib/FlatpakLauncher.cpp
++        UIProcess/Launcher/glib/XDGDBusProxy.cpp
++    )
++endif ()
++
++if (CMAKE_HOST_WIN32)
++    list(APPEND WebKit_SOURCES Shared/win/AuxiliaryProcessMainWin.cpp)
++else ()
++    list(APPEND WebKit_SOURCES Shared/unix/AuxiliaryProcessMain.cpp)
++endif ()
++
++if (CMAKE_HOST_WIN32)
++    list(APPEND WebKit_LIBRARIES shlwapi)
++endif ()
++if (NOT CMAKE_HOST_WIN32)
++    list(APPEND WebKit_LIBRARIES GLib::GioUnix)
++endif ()
++list(APPEND WebKit_LIBRARIES GLib::Module GTK::GTK)
++list(APPEND WebKit_PRIVATE_INCLUDE_DIRECTORIES ${GTK_INCLUDE_DIRS})
+ 
+ list(APPEND WebKit_MESSAGES_IN_FILES
+     UIProcess/ViewGestureController
+@@ -82,6 +118,7 @@
+     Shared/glib/UserMessage.serialization.in
+ 
+     Shared/soup/WebCoreArgumentCodersSoup.serialization.in
++    Shared/win/WTFArgumentCodersWin.serialization.in
+ )
+ 
+ list(APPEND WebKit_DERIVED_SOURCES
+
+--- a/Source/WebKit/SourcesGTK.txt
++++ b/Source/WebKit/SourcesGTK.txt
+@@ -59,9 +59,4 @@
+ NetworkProcess/webrtc/rice/RiceBackend.cpp
+ 
+-Platform/IPC/glib/ConnectionGLib.cpp
+-
+-Platform/IPC/unix/ArgumentCodersUnix.cpp
+-Platform/IPC/unix/IPCSemaphoreUnix.cpp
+-Platform/IPC/unix/IPCUtilitiesUnix.cpp
+ 
+ Platform/classifier/ResourceLoadStatisticsClassifier.cpp
+@@ -109,1 +104,0 @@
+-Shared/unix/AuxiliaryProcessMain.cpp
+@@ -254,6 +248,2 @@
+-UIProcess/Launcher/glib/ProcessLauncherGLib.cpp @no-unify
+-UIProcess/Launcher/glib/BubblewrapLauncher.cpp @no-unify
+-UIProcess/Launcher/glib/FlatpakLauncher.cpp @no-unify
+-UIProcess/Launcher/glib/XDGDBusProxy.cpp @no-unify
+ 
+ UIProcess/Notifications/glib/NotificationService.cpp
