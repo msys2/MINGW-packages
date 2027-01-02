@@ -1,0 +1,136 @@
+From 1b03f67ce1a2c910bd29454a7a2145afb4d10ec5 Mon Sep 17 00:00:00 2001
+From: Oleksandr Kulkov <oleksandr.kulkov@grlab.org>
+Date: Mon, 2 Nov 2026 15:50:15 -0500
+Subject: [PATCH] ipa-cp: Normalize bit lattices before folding jump functions
+ [PR128092]
+
+Bits above the source type's precision can be unknown in the IPA
+lattice. Extend the value and mask according to the operation type
+before passing them to bit_value_binop or bit_value_unop. Otherwise
+value_mask_to_min_max can mistake those upper bits for a varying sign
+bit and fold MAX_EXPR to the wrong operand.
+
+Bootstrapped and regression-tested on x86_64-pc-linux-gnu at
+7d652a985309ac5cd1492a505805bbd2c3781598 on 23 October 2026, with the
+default languages and --disable-multilib. No new regressions compared
+with the unmodified base. The libgomp tests were rerun after
+correcting a local Tcl module-path issue.
+
+Testcases converted to simple C ones by Martin Jambor.
+
+gcc/ChangeLog:
+
+	PR ipa/128092
+	* ipa-cp.cc (ipcp_bits_lattice::meet_with): Extend the source value
+	and mask to the operation type before folding.
+
+gcc/testsuite/ChangeLog:
+
+	PR ipa/128092
+	* gcc.dg/ipa/pr128092-1.c: New test.
+	* gcc.dg/ipa/pr128092-2.c: Likewise.
+
+Signed-off-by: Oleksandr Kulkov <oleksandr.kulkov@grlab.org>
+Co-authored-by: Martin Jambor <mjambor@suse.cz>
+---
+ gcc/ipa-cp.cc                         |  8 +++++---
+ gcc/testsuite/gcc.dg/ipa/pr128092-1.c | 23 +++++++++++++++++++++++
+ gcc/testsuite/gcc.dg/ipa/pr128092-2.c | 23 +++++++++++++++++++++++
+ 3 files changed, 51 insertions(+), 3 deletions(-)
+ create mode 100644 gcc/testsuite/gcc.dg/ipa/pr128092-1.c
+ create mode 100644 gcc/testsuite/gcc.dg/ipa/pr128092-2.c
+
+diff --git a/gcc/ipa-cp.cc b/gcc/ipa-cp.cc
+index 3eee412b4d0..35a1bf25e94 100644
+--- a/gcc/ipa-cp.cc
++++ b/gcc/ipa-cp.cc
+@@ -1048,6 +1048,9 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
+     return false;
+ 
+   widest_int adjusted_value, adjusted_mask;
++  /* The lattice may mark bits above PRECISION as unknown.  */
++  widest_int value = wi::ext (other.get_value (), precision, sgn);
++  widest_int mask = wi::ext (other.get_mask (), precision, sgn);
+ 
+   if (TREE_CODE_CLASS (code) == tcc_binary)
+     {
+@@ -1056,7 +1059,7 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
+       get_value_and_mask (operand, &o_value, &o_mask);
+ 
+       bit_value_binop (code, sgn, precision, &adjusted_value, &adjusted_mask,
+-		       sgn, precision, other.get_value (), other.get_mask (),
++		       sgn, precision, value, mask,
+ 		       TYPE_SIGN (type), TYPE_PRECISION (type), o_value, o_mask);
+ 
+       if (wi::sext (adjusted_mask, precision) == -1)
+@@ -1066,8 +1069,7 @@ ipcp_bits_lattice::meet_with (ipcp_bits_lattice& other, unsigned precision,
+   else if (TREE_CODE_CLASS (code) == tcc_unary)
+     {
+       bit_value_unop (code, sgn, precision, &adjusted_value,
+-		      &adjusted_mask, sgn, precision, other.get_value (),
+-		      other.get_mask ());
++		      &adjusted_mask, sgn, precision, value, mask);
+ 
+       if (wi::sext (adjusted_mask, precision) == -1)
+ 	return set_to_bottom ();
+diff --git a/gcc/testsuite/gcc.dg/ipa/pr128092-1.c b/gcc/testsuite/gcc.dg/ipa/pr128092-1.c
+new file mode 100644
+index 00000000000..2d7a79668fc
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/ipa/pr128092-1.c
+@@ -0,0 +1,23 @@
++/* PR ipa/128092 */
++/* { dg-do run } */
++/* { dg-options "-O2" } */
++
++static unsigned __attribute__ ((noinline))
++f (unsigned x)
++{
++  return x;
++}
++
++static unsigned __attribute__ ((noinline))
++g (int x)
++{
++  return f (x > 0 ? x : 0);
++}
++
++int
++main (void)
++{
++  if (g (1) + g (0) != 1)
++    __builtin_abort ();
++  return 0;
++}
+diff --git a/gcc/testsuite/gcc.dg/ipa/pr128092-2.c b/gcc/testsuite/gcc.dg/ipa/pr128092-2.c
+new file mode 100644
+index 00000000000..a765c4aaa1e
+--- /dev/null
++++ b/gcc/testsuite/gcc.dg/ipa/pr128092-2.c
+@@ -0,0 +1,23 @@
++/* PR ipa/128092 */
++/* { dg-do run } */
++/* { dg-options "-O2" } */
++
++static int __attribute__ ((noinline))
++f (int x)
++{
++  return x;
++}
++
++static int __attribute__ ((noinline))
++g (int x)
++{
++  return f (x < -1 ? x : -1);
++}
++
++int
++main (void)
++{
++  if (g (-3) + g (-1) != -4)
++    __builtin_abort ();
++  return 0;
++}
+-- 
+2.56.1.windows.2
+

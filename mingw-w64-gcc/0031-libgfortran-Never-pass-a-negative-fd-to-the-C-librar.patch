@@ -1,0 +1,179 @@
+From d92ad0b873038ed26575cc791a5df1191a851f7a Mon Sep 17 00:00:00 2001
+From: Federico Perini <federico.perini@gmail.com>
+Date: Thu, 19 Nov 2026 10:15:30 +0100
+Subject: [PATCH] libgfortran: Never pass a negative fd to the C library
+ [PR128486]
+
+When a standard descriptor is not open at startup, fstat fails with
+EBADF and fd_to_stream stores fd -1 in the stream of the preconnected
+unit (5, 6 or 0).  On Windows this is the state of every process that
+starts without standard handles: pythonw.exe, a GUI-subsystem program
+started from Explorer, a child created with STARTF_USESTDHANDLES and
+NULL handles.
+
+Every later operation on such a unit then passes -1 to the C library:
+raw_write calls write (-1, ...) for a PRINT, and raw_read, raw_seek,
+raw_tell, raw_size, raw_truncate and stream_isatty do the same for
+READ, REWIND, BACKSPACE, ENDFILE, INQUIRE (SIZE=) and ISATTY.  On
+mingw, find_file0 also calls id_from_fd, i.e. _get_osfhandle (-1), for
+each preconnected unit whenever find_file runs: on every INQUIRE (FILE=)
+of an existing file, and on every OPEN of an existing file when F2018
+is not allowed, which is the case in a library without a Fortran main
+program, where _gfortran_set_options never runs.
+
+POSIX fails these calls with EBADF, so the output is silently lost.
+The Universal CRT (ucrtbase.dll) instead treats a negative descriptor
+as an invalid parameter: unless the process has installed an invalid
+parameter handler, it terminates with 0xC0000409 (__fastfail).  A
+gfortran executable survives because the mingw-w64 startup code
+installs a handler, but a DLL that links libgfortran and is loaded by a
+host that installs none (such as python.exe and pythonw.exe) kills its
+host on the first OPEN of an existing file or the first PRINT.
+msvcrt.dll fails the same calls with EBADF, like POSIX.
+
+Never pass a negative descriptor to the C library: id_from_fd returns
+0, the value it already returns for an invalid handle, and the raw I/O
+functions and stream_isatty fail with EBADF.  These guards are not
+conditional on mingw, because they change nothing where the C library
+already fails such a call with EBADF.  In raw_truncate the guard is in
+the mingw branch: the other branches only call ftruncate or chsize.
+
+Assisted-by: Claude Opus 5.5
+
+	PR libfortran/128486
+
+libgfortran/ChangeLog:
+
+	* io/unix.c (id_from_fd): Return 0 for a negative file descriptor.
+	(raw_read, raw_write, raw_seek, raw_tell, raw_size): Fail with
+	EBADF for a negative file descriptor.
+	(raw_truncate) [__MINGW32__]: Likewise.
+	(stream_isatty): Likewise, returning 0.
+
+Signed-off-by: Federico Perini <federico.perini@gmail.com>
+---
+ libgfortran/io/unix.c | 52 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/libgfortran/io/unix.c b/libgfortran/io/unix.c
+index b5d37eccab9..60985b25ca4 100644
+--- a/libgfortran/io/unix.c
++++ b/libgfortran/io/unix.c
+@@ -96,6 +96,10 @@ id_from_path (const char *path)
+ static uint64_t
+ id_from_fd (const int fd)
+ {
++  /* A preconnected unit without a standard handle has fd -1 (see
++     fd_to_stream); the Universal CRT can abort the process on it.  */
++  if (fd < 0)
++    return 0;
+   return id_from_handle ((HANDLE) _get_osfhandle (fd));
+ }
+ 
+@@ -295,6 +299,11 @@ functions take the unix_stream struct rather than an integer file
+ descriptor. Also, for POSIX read() and write() a nbyte argument larger
+ than SSIZE_MAX is undefined; here the type of nbyte is ssize_t rather
+ than size_t as for POSIX read/write.
++
++A stream whose file descriptor is negative (a preconnected unit whose
++standard descriptor is not open, see fd_to_stream) fails with EBADF,
++as POSIX specifies, without passing the descriptor to the C library:
++the Universal CRT on Windows can abort the process on a negative one.
+ *********************************************************************/
+ 
+ static int
+@@ -311,6 +320,12 @@ raw_flush (unix_stream *s  __attribute__ ((unused)))
+ static ssize_t
+ raw_read (unix_stream *s, void *buf, ssize_t nbyte)
+ {
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
++
+   /* For read we can't do I/O in a loop like raw_write does, because
+      that will break applications that wait for interactive I/O.  We
+      still can loop around EINTR, though.  This however causes a
+@@ -355,6 +370,12 @@ raw_write (unix_stream *s, const void *buf, ssize_t nbyte)
+   ssize_t trans, bytes_left;
+   char *buf_st;
+ 
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
++
+   bytes_left = nbyte;
+   buf_st = (char *) buf;
+ 
+@@ -383,6 +404,11 @@ raw_write (unix_stream *s, const void *buf, ssize_t nbyte)
+ static gfc_offset
+ raw_seek (unix_stream *s, gfc_offset offset, int whence)
+ {
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
+   while (true)
+     {
+       gfc_offset off = lseek (s->fd, offset, whence);
+@@ -395,6 +421,11 @@ raw_seek (unix_stream *s, gfc_offset offset, int whence)
+ static gfc_offset
+ raw_tell (unix_stream *s)
+ {
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
+   while (true)
+     {
+       gfc_offset off = lseek (s->fd, 0, SEEK_CUR);
+@@ -408,6 +439,11 @@ static gfc_offset
+ raw_size (unix_stream *s)
+ {
+   struct stat statbuf;
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
+   if (TEMP_FAILURE_RETRY (fstat (s->fd, &statbuf)) == -1)
+     return -1;
+   if (S_ISREG (statbuf.st_mode))
+@@ -423,6 +459,11 @@ raw_truncate (unix_stream *s, gfc_offset length)
+   HANDLE h;
+   gfc_offset cur;
+ 
++  if (s->fd < 0)
++    {
++      errno = EBADF;
++      return -1;
++    }
+   if (isatty (s->fd))
+     {
+       errno = EBADF;
+@@ -2097,7 +2138,16 @@ inquire_readwrite (const char *string, gfc_charlen_type len)
+ int
+ stream_isatty (stream *s)
+ {
+-  return isatty (((unix_stream *) s)->fd);
++  int fd = ((unix_stream *) s)->fd;
++
++  /* As in the raw I/O functions, a negative fd fails with EBADF instead
++     of reaching the C library.  */
++  if (fd < 0)
++    {
++      errno = EBADF;
++      return 0;
++    }
++  return isatty (fd);
+ }
+ 
+ int
+-- 
+2.56.1.windows.2
+
